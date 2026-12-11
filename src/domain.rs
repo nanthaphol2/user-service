@@ -1,0 +1,317 @@
+//! Validated domain types shared by the HTTP layer and the repositories.
+//!
+//! Request fields are parsed into these newtypes during JSON deserialization
+//! (`#[serde(try_from = "String")]`), so a handler can never receive an invalid
+//! username, password, or policy version.
+
+use std::ops::RangeInclusive;
+
+use chrono::{DateTime, Utc};
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Allowed username length in bytes (usernames are ASCII-only, so bytes == chars).
+const USERNAME_LEN: RangeInclusive<usize> = 3..=32;
+/// Allowed password length in Unicode characters.
+const PASSWORD_LEN: RangeInclusive<usize> = 8..=128;
+/// Maximum length of a policy version label, e.g. `"2026-01"` or `"v3.1"`.
+const POLICY_VERSION_MAX_LEN: usize = 32;
+
+/// Reasons a raw value fails domain validation.
+///
+/// The `Display` text becomes the client-facing error message, so it must never
+/// echo the rejected value (it could be a password).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DomainError {
+    /// Username has the wrong length or contains disallowed characters.
+    #[error("username must be 3-32 characters of a-z, A-Z, 0-9, '_' or '.'")]
+    InvalidUsername,
+    /// Password length is outside the allowed range.
+    #[error("password must be 8-128 characters")]
+    InvalidPassword,
+    /// Policy version is blank or too long.
+    #[error("policy_version must be 1-32 non-blank characters")]
+    InvalidPolicyVersion,
+    /// A stored consent purpose is not one of the known variants.
+    #[error("unknown consent purpose")]
+    UnknownConsentPurpose,
+}
+
+/// A validated username: 3-32 ASCII characters of `[a-zA-Z0-9_.]`.
+///
+/// Uniqueness is case-insensitive (enforced by the database), but the original
+/// casing is preserved for display.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Username(String);
+
+impl Username {
+    /// Borrow the username as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Username {
+    type Error = DomainError;
+
+    /// Validate length and character set.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::InvalidUsername` if the value is out of range or has
+    /// a character other than ASCII alphanumerics, `_`, or `.`.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let valid_chars = value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.');
+        if USERNAME_LEN.contains(&value.len()) && valid_chars {
+            Ok(Self(value))
+        } else {
+            Err(DomainError::InvalidUsername)
+        }
+    }
+}
+
+/// A new password that satisfies the password policy.
+///
+/// The value is wrapped in `SecretString`, so `Debug` output is redacted and
+/// the memory is zeroed on drop. Only use this for passwords being *set*;
+/// passwords being *checked* use a plain `SecretString` so the policy is not
+/// revealed to someone guessing credentials.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Password(SecretString);
+
+impl Password {
+    /// Consume the wrapper and return the inner secret.
+    pub fn into_secret(self) -> SecretString {
+        self.0
+    }
+}
+
+impl TryFrom<String> for Password {
+    type Error = DomainError;
+
+    /// Validate the password length in characters (not bytes, so Thai and other
+    /// multibyte scripts are measured fairly).
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::InvalidPassword` if the length is outside 8-128.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if PASSWORD_LEN.contains(&value.chars().count()) {
+            Ok(Self(SecretString::from(value)))
+        } else {
+            Err(DomainError::InvalidPassword)
+        }
+    }
+}
+
+/// Version label of the policy document a consent refers to.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct PolicyVersion(String);
+
+impl PolicyVersion {
+    /// Borrow the version label as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for PolicyVersion {
+    type Error = DomainError;
+
+    /// Validate that the label is non-blank and at most 32 characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::InvalidPolicyVersion` if blank or too long.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.trim().is_empty() || value.chars().count() > POLICY_VERSION_MAX_LEN {
+            Err(DomainError::InvalidPolicyVersion)
+        } else {
+            Ok(Self(value))
+        }
+    }
+}
+
+/// The purpose a PDPA consent is given for.
+///
+/// Serialized as `snake_case` in JSON and stored as the same text in Postgres.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsentPurpose {
+    /// Acceptance of the privacy policy. Required at registration.
+    PrivacyPolicy,
+    /// Acceptance of the terms of service.
+    Terms,
+    /// Permission to send marketing communication.
+    Marketing,
+    /// Permission to use personal data for analytics.
+    Analytics,
+}
+
+impl ConsentPurpose {
+    /// The text stored in the `user_consents.purpose` column.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PrivacyPolicy => "privacy_policy",
+            Self::Terms => "terms",
+            Self::Marketing => "marketing",
+            Self::Analytics => "analytics",
+        }
+    }
+}
+
+impl TryFrom<String> for ConsentPurpose {
+    type Error = DomainError;
+
+    /// Parse the stored column text back into a purpose.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::UnknownConsentPurpose` for unrecognised text.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "privacy_policy" => Ok(Self::PrivacyPolicy),
+            "terms" => Ok(Self::Terms),
+            "marketing" => Ok(Self::Marketing),
+            "analytics" => Ok(Self::Analytics),
+            _ => Err(DomainError::UnknownConsentPurpose),
+        }
+    }
+}
+
+/// A consent action submitted by a client (grant or withdrawal).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ConsentInput {
+    /// What the consent is for.
+    pub purpose: ConsentPurpose,
+    /// Which version of the policy the user saw.
+    pub policy_version: PolicyVersion,
+    /// `true` to grant, `false` to withdraw.
+    pub granted: bool,
+}
+
+/// Public view of a user. Never contains the password hash.
+///
+/// `sqlx::FromRow` lets the Postgres repository map a result row straight into
+/// this struct by column name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct User {
+    /// Time-ordered UUID v7.
+    pub id: Uuid,
+    /// Username with its original casing.
+    pub username: String,
+    /// When the user registered.
+    pub created_at: DateTime<Utc>,
+    /// When the user was last modified.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A user together with their stored password hash, used only for verification.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct UserCredentials {
+    /// The public user fields. `flatten` reads them from the same row.
+    #[sqlx(flatten)]
+    pub user: User,
+    /// Argon2id PHC string.
+    pub password_hash: String,
+}
+
+/// One recorded consent action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct Consent {
+    /// What the consent is for. Stored as text and parsed via `TryFrom<String>`.
+    #[sqlx(try_from = "String")]
+    pub purpose: ConsentPurpose,
+    /// Which version of the policy the user saw.
+    pub policy_version: String,
+    /// `true` for a grant, `false` for a withdrawal.
+    pub granted: bool,
+    /// When the action was recorded.
+    pub created_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use secrecy::ExposeSecret;
+
+    use super::*;
+
+    #[test]
+    fn username_accepts_valid_and_boundary_lengths() {
+        for name in ["abc", "john.doe_99", &"a".repeat(32)] {
+            assert!(Username::try_from(name.to_owned()).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn username_rejects_bad_length_and_characters() {
+        for name in ["ab", &"a".repeat(33), "john doe", "john-doe", "สมชาย", ""] {
+            assert_eq!(
+                Username::try_from(name.to_owned()),
+                Err(DomainError::InvalidUsername),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn password_length_counts_characters_not_bytes() {
+        // 8 Thai characters are 24 bytes in UTF-8 but must count as 8.
+        let thai = Password::try_from("รหัสผ่านดี".chars().take(8).collect::<String>())
+            .expect("8 chars is valid");
+        assert_eq!(thai.into_secret().expose_secret().chars().count(), 8);
+        assert!(Password::try_from("a".repeat(128)).is_ok());
+    }
+
+    #[test]
+    fn password_rejects_out_of_range_lengths() {
+        for value in ["short", &"a".repeat(129)] {
+            assert!(matches!(
+                Password::try_from(value.to_owned()),
+                Err(DomainError::InvalidPassword)
+            ));
+        }
+    }
+
+    #[test]
+    fn password_debug_is_redacted() {
+        let password = Password::try_from("supersecret".to_owned()).expect("valid");
+        assert!(!format!("{password:?}").contains("supersecret"));
+    }
+
+    #[test]
+    fn policy_version_validation() {
+        assert!(PolicyVersion::try_from("2026-01".to_owned()).is_ok());
+        for value in ["", "   ", &"v".repeat(33)] {
+            assert_eq!(
+                PolicyVersion::try_from(value.to_owned()),
+                Err(DomainError::InvalidPolicyVersion)
+            );
+        }
+    }
+
+    #[test]
+    fn consent_purpose_round_trips_through_text_and_json() {
+        for purpose in [
+            ConsentPurpose::PrivacyPolicy,
+            ConsentPurpose::Terms,
+            ConsentPurpose::Marketing,
+            ConsentPurpose::Analytics,
+        ] {
+            let text = purpose.as_str();
+            assert_eq!(ConsentPurpose::try_from(text.to_owned()), Ok(purpose));
+            let json = serde_json::to_string(&purpose).expect("serializable");
+            assert_eq!(json, format!("\"{text}\""));
+        }
+        assert_eq!(
+            ConsentPurpose::try_from("unknown".to_owned()),
+            Err(DomainError::UnknownConsentPurpose)
+        );
+    }
+}
