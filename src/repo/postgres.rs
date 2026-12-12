@@ -1,10 +1,23 @@
 //! Postgres implementation of `UserRepository` using runtime-checked sqlx queries.
 
+use std::collections::HashMap;
+
+use anyhow::Context;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{RepoError, RepoResult, UserRepository};
-use crate::domain::{Consent, ConsentInput, User, UserCredentials, Username};
+use crate::domain::{
+    Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, NewConsent, User,
+    UserCredentials, Username,
+};
+
+/// Unique index on active usernames (see `migrations/0001_init.sql`).
+const USERNAME_UNIQUE: &str = "users_username_active_uq";
+/// Unique constraint on consent `(purpose, policy_version)`.
+const CONSENT_UNIQUE: &str = "consents_purpose_version_uq";
+/// Foreign key from `user_consents.consent_id` (Postgres' default `<table>_<column>_fkey` name).
+const CONSENT_FOREIGN_KEY: &str = "user_consents_consent_id_fkey";
 
 /// Columns that make up a `User`. A macro (not a `const`) because `concat!`
 /// only accepts literals, and that lets every query be a `&'static str`.
@@ -14,22 +27,46 @@ macro_rules! user_columns {
     };
 }
 
-/// Columns that make up a `Consent`.
+/// Columns that make up a `ConsentDefinition`.
+macro_rules! definition_columns {
+    () => {
+        "id, purpose, policy_version, consent_txt, created_at, updated_at"
+    };
+}
+
+/// Columns that make up a `Consent`: a `user_consents` row aliased `uc` joined
+/// with its definition aliased `c`.
 macro_rules! consent_columns {
     () => {
-        "purpose, policy_version, granted, created_at"
+        "uc.consent_id, c.purpose, c.policy_version, c.consent_txt, uc.granted, uc.created_at"
+    };
+}
+
+/// Join that supplies the definition columns for `consent_columns!`.
+macro_rules! consent_join {
+    () => {
+        " JOIN consents c ON c.id = uc.consent_id"
     };
 }
 
 impl From<sqlx::Error> for RepoError {
     fn from(error: sqlx::Error) -> Self {
-        match &error {
-            // The only unique index besides primary keys is the active-username index.
-            sqlx::Error::Database(db_error) if db_error.is_unique_violation() => {
-                Self::UsernameTaken
+        // Constraint names tell apart violations that share an SQLSTATE code.
+        if let sqlx::Error::Database(db_error) = &error {
+            match db_error.constraint() {
+                Some(USERNAME_UNIQUE) if db_error.is_unique_violation() => {
+                    return Self::UsernameTaken;
+                }
+                Some(CONSENT_UNIQUE) if db_error.is_unique_violation() => {
+                    return Self::ConsentExists;
+                }
+                Some(CONSENT_FOREIGN_KEY) if db_error.is_foreign_key_violation() => {
+                    return Self::UnknownConsent;
+                }
+                _ => {}
             }
-            _ => Self::Backend(error.into()),
         }
+        Self::Backend(error.into())
     }
 }
 
@@ -70,6 +107,48 @@ impl PgUserRepository {
 }
 
 impl UserRepository for PgUserRepository {
+    async fn create_consent(&self, consent: &NewConsent) -> RepoResult<ConsentDefinition> {
+        Ok(sqlx::query_as(concat!(
+            "INSERT INTO consents (purpose, policy_version, consent_txt) VALUES ($1, $2, $3) \
+             RETURNING ",
+            definition_columns!()
+        ))
+        .bind(consent.purpose.as_str())
+        .bind(consent.policy_version.as_str())
+        .bind(consent.consent_txt.as_str())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn list_consents(&self) -> RepoResult<Vec<ConsentDefinition>> {
+        Ok(sqlx::query_as(concat!(
+            "SELECT ",
+            definition_columns!(),
+            " FROM consents ORDER BY purpose, created_at DESC, id DESC"
+        ))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn consent_purposes(
+        &self,
+        ids: &[ConsentId],
+    ) -> RepoResult<HashMap<ConsentId, ConsentPurpose>> {
+        let rows: Vec<(ConsentId, String)> =
+            sqlx::query_as("SELECT id, purpose FROM consents WHERE id = ANY($1)")
+                .bind(ids)
+                .fetch_all(&self.pool)
+                .await?;
+        // `collect` into `Result<HashMap, _>` stops at the first unparsable purpose.
+        rows.into_iter()
+            .map(|(id, purpose)| {
+                let purpose = ConsentPurpose::try_from(purpose)
+                    .with_context(|| format!("consent {} has an invalid purpose", id.0))?;
+                Ok((id, purpose))
+            })
+            .collect()
+    }
+
     async fn create_user(
         &self,
         username: &Username,
@@ -90,16 +169,16 @@ impl UserRepository for PgUserRepository {
         .await?;
 
         // Insert all consents in one round trip by passing parallel arrays to UNNEST.
-        let purposes: Vec<&str> = consents.iter().map(|c| c.purpose.as_str()).collect();
-        let versions: Vec<&str> = consents.iter().map(|c| c.policy_version.as_str()).collect();
-        let granted: Vec<bool> = consents.iter().map(|c| c.granted).collect();
+        let (consent_ids, granted): (Vec<ConsentId>, Vec<bool>) = consents
+            .iter()
+            .map(|consent| (consent.consent_id, consent.granted))
+            .unzip();
         sqlx::query(
-            "INSERT INTO user_consents (user_id, purpose, policy_version, granted) \
-             SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::bool[])",
+            "INSERT INTO user_consents (user_id, consent_id, granted) \
+             SELECT $1, * FROM UNNEST($2::bigint[], $3::bool[])",
         )
         .bind(user.id)
-        .bind(&purposes)
-        .bind(&versions)
+        .bind(&consent_ids)
         .bind(&granted)
         .execute(&mut *tx)
         .await?;
@@ -194,10 +273,11 @@ impl UserRepository for PgUserRepository {
         self.consents_if_active(
             user_id,
             concat!(
-                "SELECT DISTINCT ON (purpose) ",
+                "SELECT DISTINCT ON (c.purpose) ",
                 consent_columns!(),
-                " FROM user_consents WHERE user_id = $1 \
-                 ORDER BY purpose, created_at DESC, id DESC"
+                " FROM user_consents uc",
+                consent_join!(),
+                " WHERE uc.user_id = $1 ORDER BY c.purpose, uc.created_at DESC, uc.id DESC"
             ),
         )
         .await
@@ -209,7 +289,9 @@ impl UserRepository for PgUserRepository {
             concat!(
                 "SELECT ",
                 consent_columns!(),
-                " FROM user_consents WHERE user_id = $1 ORDER BY created_at DESC, id DESC"
+                " FROM user_consents uc",
+                consent_join!(),
+                " WHERE uc.user_id = $1 ORDER BY uc.created_at DESC, uc.id DESC"
             ),
         )
         .await
@@ -222,14 +304,17 @@ impl UserRepository for PgUserRepository {
     ) -> RepoResult<Option<Consent>> {
         // INSERT ... SELECT from users inserts nothing (and returns no row) when the
         // user is missing or deleted, so existence is checked in the same statement.
+        // The CTE then joins the new row with its definition in the same round trip.
         Ok(sqlx::query_as(concat!(
-            "INSERT INTO user_consents (user_id, purpose, policy_version, granted) \
-             SELECT id, $2, $3, $4 FROM users WHERE id = $1 AND deleted_at IS NULL RETURNING ",
-            consent_columns!()
+            "WITH uc AS (INSERT INTO user_consents (user_id, consent_id, granted) \
+             SELECT id, $2, $3 FROM users WHERE id = $1 AND deleted_at IS NULL \
+             RETURNING consent_id, granted, created_at) SELECT ",
+            consent_columns!(),
+            " FROM uc",
+            consent_join!()
         ))
         .bind(user_id)
-        .bind(consent.purpose.as_str())
-        .bind(consent.policy_version.as_str())
+        .bind(consent.consent_id)
         .bind(consent.granted)
         .fetch_optional(&self.pool)
         .await?)

@@ -1,7 +1,8 @@
 //! In-memory `UserRepository` used as a test double for handler tests.
 //!
 //! It mirrors the Postgres semantics that the API relies on: case-insensitive
-//! uniqueness among active users only, soft delete, and newest-first consents.
+//! uniqueness among active users only, soft delete, newest-first consents, and
+//! the consent catalog's unique `(purpose, policy_version)` and foreign key.
 
 use std::{
     collections::HashMap,
@@ -12,7 +13,10 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::{RepoError, RepoResult, UserRepository};
-use crate::domain::{Consent, ConsentInput, User, UserCredentials, Username};
+use crate::domain::{
+    Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, NewConsent, User,
+    UserCredentials, Username,
+};
 
 /// A stored user row, including the fields hidden from the API.
 #[derive(Debug, Clone)]
@@ -25,16 +29,19 @@ pub struct StoredUser {
     pub deleted_at: Option<DateTime<Utc>>,
 }
 
-/// A stored consent row.
+/// A stored `user_consents` row.
 #[derive(Debug, Clone)]
 struct StoredConsent {
     user_id: Uuid,
-    consent: Consent,
+    input: ConsentInput,
+    created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Default)]
 struct State {
     users: HashMap<Uuid, StoredUser>,
+    /// Consent catalog. A definition's id is its index + 1, like a Postgres identity.
+    definitions: Vec<ConsentDefinition>,
     /// Append-only, so insertion order is chronological order.
     consents: Vec<StoredConsent>,
 }
@@ -59,26 +66,56 @@ impl State {
         })
     }
 
+    fn definition(&self, id: ConsentId) -> Option<&ConsentDefinition> {
+        let index = usize::try_from(id.0).ok()?.checked_sub(1)?;
+        self.definitions.get(index)
+    }
+
+    /// Join a stored row with its definition, like `consent_columns!` in Postgres.
+    fn joined(&self, row: &StoredConsent) -> Consent {
+        let definition = self
+            .definition(row.input.consent_id)
+            .expect("stored consents only reference existing definitions");
+        Consent {
+            consent_id: definition.id,
+            purpose: definition.purpose,
+            policy_version: definition.policy_version.clone(),
+            consent_txt: definition.consent_txt.clone(),
+            granted: row.input.granted,
+            created_at: row.created_at,
+        }
+    }
+
     /// Newest-first consents for one user.
-    fn history(&self, user_id: Uuid) -> impl Iterator<Item = &Consent> {
+    fn history(&self, user_id: Uuid) -> impl Iterator<Item = Consent> {
         self.consents
             .iter()
             .rev()
             .filter(move |row| row.user_id == user_id)
-            .map(|row| &row.consent)
+            .map(|row| self.joined(row))
     }
 
-    fn push_consent(&mut self, user_id: Uuid, input: &ConsentInput) -> Consent {
-        let consent = Consent {
-            purpose: input.purpose,
-            policy_version: input.policy_version.as_str().to_owned(),
-            granted: input.granted,
+    /// Fail like the Postgres foreign key if any consent id is unknown.
+    fn check_definitions(&self, inputs: &[ConsentInput]) -> RepoResult<()> {
+        if inputs
+            .iter()
+            .all(|input| self.definition(input.consent_id).is_some())
+        {
+            Ok(())
+        } else {
+            Err(RepoError::UnknownConsent)
+        }
+    }
+
+    /// Append a row whose consent id has already been checked.
+    fn push_consent(&mut self, user_id: Uuid, input: ConsentInput) -> Consent {
+        let row = StoredConsent {
+            user_id,
+            input,
             created_at: Utc::now(),
         };
-        self.consents.push(StoredConsent {
-            user_id,
-            consent: consent.clone(),
-        });
+        let consent = self.joined(&row);
+        self.consents.push(row);
         consent
     }
 }
@@ -103,6 +140,36 @@ impl InMemoryRepo {
             .expect("test repo lock poisoned by a panicking test")
     }
 
+    /// Insert a consent definition synchronously, so tests can seed the catalog
+    /// without an async runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns `RepoError::ConsentExists` if the purpose and policy version are taken.
+    pub fn insert_consent(&self, consent: &NewConsent) -> RepoResult<ConsentDefinition> {
+        let mut state = self.write();
+        let policy_version = consent.policy_version.as_str();
+        if state
+            .definitions
+            .iter()
+            .any(|row| row.purpose == consent.purpose && row.policy_version == policy_version)
+        {
+            return Err(RepoError::ConsentExists);
+        }
+        let id = i64::try_from(state.definitions.len() + 1).expect("test catalog fits in i64");
+        let now = Utc::now();
+        let definition = ConsentDefinition {
+            id: ConsentId(id),
+            purpose: consent.purpose,
+            policy_version: policy_version.to_owned(),
+            consent_txt: consent.consent_txt.as_str().to_owned(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.definitions.push(definition.clone());
+        Ok(definition)
+    }
+
     /// Raw row lookup that includes soft-deleted users, for test assertions.
     pub fn stored_user(&self, id: Uuid) -> Option<StoredUser> {
         self.read().users.get(&id).cloned()
@@ -110,6 +177,30 @@ impl InMemoryRepo {
 }
 
 impl UserRepository for InMemoryRepo {
+    async fn create_consent(&self, consent: &NewConsent) -> RepoResult<ConsentDefinition> {
+        self.insert_consent(consent)
+    }
+
+    async fn list_consents(&self) -> RepoResult<Vec<ConsentDefinition>> {
+        let mut definitions = self.read().definitions.clone();
+        // Same order as Postgres: purpose text ascending, then newest (highest id) first.
+        definitions.sort_unstable_by(|left, right| {
+            (left.purpose.as_str(), right.id.0).cmp(&(right.purpose.as_str(), left.id.0))
+        });
+        Ok(definitions)
+    }
+
+    async fn consent_purposes(
+        &self,
+        ids: &[ConsentId],
+    ) -> RepoResult<HashMap<ConsentId, ConsentPurpose>> {
+        let state = self.read();
+        Ok(ids
+            .iter()
+            .filter_map(|&id| state.definition(id).map(|row| (id, row.purpose)))
+            .collect())
+    }
+
     async fn create_user(
         &self,
         username: &Username,
@@ -120,6 +211,7 @@ impl UserRepository for InMemoryRepo {
         if state.username_taken(username.as_str(), None) {
             return Err(RepoError::UsernameTaken);
         }
+        state.check_definitions(consents)?;
         let now = Utc::now();
         let user = User {
             id: Uuid::now_v7(),
@@ -135,7 +227,7 @@ impl UserRepository for InMemoryRepo {
                 deleted_at: None,
             },
         );
-        for consent in consents {
+        for &consent in consents {
             state.push_consent(user.id, consent);
         }
         Ok(user)
@@ -225,7 +317,7 @@ impl UserRepository for InMemoryRepo {
         let mut latest: Vec<Consent> = Vec::new();
         for consent in state.history(user_id) {
             if latest.iter().all(|seen| seen.purpose != consent.purpose) {
-                latest.push(consent.clone());
+                latest.push(consent);
             }
         }
         latest.sort_unstable_by_key(|consent| consent.purpose.as_str());
@@ -236,7 +328,7 @@ impl UserRepository for InMemoryRepo {
         let state = self.read();
         Ok(state
             .active(user_id)
-            .map(|_| state.history(user_id).cloned().collect()))
+            .map(|_| state.history(user_id).collect()))
     }
 
     async fn add_consent(
@@ -248,6 +340,7 @@ impl UserRepository for InMemoryRepo {
         if state.active(user_id).is_none() {
             return Ok(None);
         }
-        Ok(Some(state.push_consent(user_id, consent)))
+        state.check_definitions(std::slice::from_ref(consent))?;
+        Ok(Some(state.push_consent(user_id, *consent)))
     }
 }

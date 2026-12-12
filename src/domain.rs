@@ -2,7 +2,7 @@
 //!
 //! Request fields are parsed into these newtypes during JSON deserialization
 //! (`#[serde(try_from = "String")]`), so a handler can never receive an invalid
-//! username, password, or policy version.
+//! username, password, policy version, or consent text.
 
 use std::ops::RangeInclusive;
 
@@ -17,6 +17,8 @@ const USERNAME_LEN: RangeInclusive<usize> = 3..=32;
 const PASSWORD_LEN: RangeInclusive<usize> = 8..=128;
 /// Maximum length of a policy version label, e.g. `"2026-01"` or `"v3.1"`.
 const POLICY_VERSION_MAX_LEN: usize = 32;
+/// Maximum length of a consent text in Unicode characters.
+const CONSENT_TEXT_MAX_LEN: usize = 10_000;
 
 /// Reasons a raw value fails domain validation.
 ///
@@ -33,6 +35,9 @@ pub enum DomainError {
     /// Policy version is blank or too long.
     #[error("policy_version must be 1-32 non-blank characters")]
     InvalidPolicyVersion,
+    /// Consent text is blank or too long.
+    #[error("consent_txt must be 1-10000 non-blank characters")]
+    InvalidConsentText,
     /// A stored consent purpose is not one of the known variants.
     #[error("unknown consent purpose")]
     UnknownConsentPurpose,
@@ -130,13 +135,57 @@ impl TryFrom<String> for PolicyVersion {
     ///
     /// Returns `DomainError::InvalidPolicyVersion` if blank or too long.
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value.trim().is_empty() || value.chars().count() > POLICY_VERSION_MAX_LEN {
-            Err(DomainError::InvalidPolicyVersion)
-        } else {
+        if non_blank_within(&value, POLICY_VERSION_MAX_LEN) {
             Ok(Self(value))
+        } else {
+            Err(DomainError::InvalidPolicyVersion)
         }
     }
 }
+
+/// Validate that `value` is non-blank and at most `max_len` characters.
+fn non_blank_within(value: &str, max_len: usize) -> bool {
+    !value.trim().is_empty() && value.chars().count() <= max_len
+}
+
+/// Full text of a consent definition, shown to the user when they decide.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ConsentText(String);
+
+impl ConsentText {
+    /// Borrow the text as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ConsentText {
+    type Error = DomainError;
+
+    /// Validate that the text is non-blank and at most 10 000 characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::InvalidConsentText` if blank or too long.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if non_blank_within(&value, CONSENT_TEXT_MAX_LEN) {
+            Ok(Self(value))
+        } else {
+            Err(DomainError::InvalidConsentText)
+        }
+    }
+}
+
+/// Primary key of a consent definition (the `consents.id` column).
+///
+/// `transparent` makes serde and sqlx treat it exactly like the inner `i64`, so
+/// it is a plain number in JSON and a `BIGINT` in Postgres. The newtype only
+/// stops a consent id from being mixed up with any other integer at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(transparent)]
+#[sqlx(transparent)]
+pub struct ConsentId(pub i64);
 
 /// The purpose a PDPA consent is given for.
 ///
@@ -155,7 +204,7 @@ pub enum ConsentPurpose {
 }
 
 impl ConsentPurpose {
-    /// The text stored in the `user_consents.purpose` column.
+    /// The text stored in the `consents.purpose` column.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PrivacyPolicy => "privacy_policy",
@@ -185,13 +234,40 @@ impl TryFrom<String> for ConsentPurpose {
     }
 }
 
-/// A consent action submitted by a client (grant or withdrawal).
+/// Body of `POST /consents`: a new consent definition.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ConsentInput {
+pub struct NewConsent {
     /// What the consent is for.
     pub purpose: ConsentPurpose,
-    /// Which version of the policy the user saw.
+    /// Version label of the policy document.
     pub policy_version: PolicyVersion,
+    /// The text the user is shown.
+    pub consent_txt: ConsentText,
+}
+
+/// A stored consent definition (one row of `consents`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct ConsentDefinition {
+    /// Primary key; clients send it back when granting or withdrawing.
+    pub id: ConsentId,
+    /// What the consent is for. Stored as text and parsed via `TryFrom<String>`.
+    #[sqlx(try_from = "String")]
+    pub purpose: ConsentPurpose,
+    /// Version label of the policy document.
+    pub policy_version: String,
+    /// The text the user is shown.
+    pub consent_txt: String,
+    /// When the definition was created.
+    pub created_at: DateTime<Utc>,
+    /// When the definition was last modified.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A consent action submitted by a client (grant or withdrawal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct ConsentInput {
+    /// Which consent definition the action refers to.
+    pub consent_id: ConsentId,
     /// `true` to grant, `false` to withdraw.
     pub granted: bool,
 }
@@ -222,14 +298,18 @@ pub struct UserCredentials {
     pub password_hash: String,
 }
 
-/// One recorded consent action.
+/// One recorded consent action, joined with its definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub struct Consent {
+    /// Which consent definition the action refers to.
+    pub consent_id: ConsentId,
     /// What the consent is for. Stored as text and parsed via `TryFrom<String>`.
     #[sqlx(try_from = "String")]
     pub purpose: ConsentPurpose,
     /// Which version of the policy the user saw.
     pub policy_version: String,
+    /// The text the user was shown.
+    pub consent_txt: String,
     /// `true` for a grant, `false` for a withdrawal.
     pub granted: bool,
     /// When the action was recorded.
@@ -294,6 +374,29 @@ mod tests {
                 Err(DomainError::InvalidPolicyVersion)
             );
         }
+    }
+
+    #[test]
+    fn consent_text_validation() {
+        assert!(ConsentText::try_from("ยินยอมให้ใช้ข้อมูล".to_owned()).is_ok());
+        assert!(ConsentText::try_from("ก".repeat(10_000)).is_ok());
+        for value in ["", " \n\t ", &"a".repeat(10_001)] {
+            assert_eq!(
+                ConsentText::try_from(value.to_owned()),
+                Err(DomainError::InvalidConsentText)
+            );
+        }
+    }
+
+    #[test]
+    fn consent_id_is_a_plain_json_number() {
+        assert_eq!(
+            serde_json::to_string(&ConsentId(7)).expect("serializable"),
+            "7"
+        );
+        let parsed: ConsentInput =
+            serde_json::from_str(r#"{"consent_id": 7, "granted": true}"#).expect("valid");
+        assert_eq!(parsed.consent_id, ConsentId(7));
     }
 
     #[test]

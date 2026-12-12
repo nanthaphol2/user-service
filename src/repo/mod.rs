@@ -3,11 +3,14 @@
 //! Handlers depend on the `UserRepository` trait rather than on Postgres
 //! directly, so tests can swap in the in-memory implementation.
 
-use std::future::Future;
+use std::{collections::HashMap, future::Future};
 
 use uuid::Uuid;
 
-use crate::domain::{Consent, ConsentInput, User, UserCredentials, Username};
+use crate::domain::{
+    Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, NewConsent, User,
+    UserCredentials, Username,
+};
 
 #[cfg(test)]
 pub mod memory;
@@ -19,6 +22,12 @@ pub enum RepoError {
     /// An active user already has this username (case-insensitive).
     #[error("username already taken")]
     UsernameTaken,
+    /// A consent definition with this purpose and policy version already exists.
+    #[error("consent already exists")]
+    ConsentExists,
+    /// A referenced `consent_id` does not exist.
+    #[error("unknown consent_id")]
+    UnknownConsent,
     /// Any other storage failure.
     #[error(transparent)]
     Backend(#[from] anyhow::Error),
@@ -36,11 +45,31 @@ pub type RepoResult<T> = Result<T, RepoError>;
 /// axum needs to run handlers across threads. Implementations can still be
 /// written with `async fn`.
 pub trait UserRepository: Send + Sync + 'static {
+    /// Insert a consent definition.
+    ///
+    /// # Errors
+    ///
+    /// Returns `RepoError::ConsentExists` if the purpose and policy version are taken.
+    fn create_consent(
+        &self,
+        consent: &NewConsent,
+    ) -> impl Future<Output = RepoResult<ConsentDefinition>> + Send;
+
+    /// Every consent definition, ordered by purpose and then newest first.
+    fn list_consents(&self) -> impl Future<Output = RepoResult<Vec<ConsentDefinition>>> + Send;
+
+    /// Purposes of the given consent definitions. Unknown ids are absent from the map.
+    fn consent_purposes(
+        &self,
+        ids: &[ConsentId],
+    ) -> impl Future<Output = RepoResult<HashMap<ConsentId, ConsentPurpose>>> + Send;
+
     /// Insert a user and their initial consents atomically.
     ///
     /// # Errors
     ///
     /// Returns `RepoError::UsernameTaken` if an active user has the username.
+    /// Returns `RepoError::UnknownConsent` if a `consent_id` does not exist.
     fn create_user(
         &self,
         username: &Username,
@@ -111,6 +140,10 @@ pub trait UserRepository: Send + Sync + 'static {
     ) -> impl Future<Output = RepoResult<Option<Vec<Consent>>>> + Send;
 
     /// Append a consent action. Returns `None` if the user does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns `RepoError::UnknownConsent` if the `consent_id` does not exist.
     fn add_consent(
         &self,
         user_id: Uuid,

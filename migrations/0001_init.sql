@@ -10,16 +10,27 @@ CREATE TABLE users (
 -- Uniqueness covers active users only, so a soft-deleted user's username can be reused.
 CREATE UNIQUE INDEX users_username_active_uq ON users (lower(username)) WHERE deleted_at IS NULL;
 
--- Append-only PDPA consent log: one row per grant or withdrawal.
-CREATE TABLE user_consents (
+-- Catalog of PDPA consent definitions: one row per (purpose, policy_version) with the
+-- text the user is shown. Named constraint so the app can tell it apart from the
+-- username index when mapping unique violations.
+CREATE TABLE consents (
     id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    user_id        UUID NOT NULL REFERENCES users(id),
     purpose        TEXT NOT NULL,
     policy_version TEXT NOT NULL,
-    granted        BOOLEAN NOT NULL,
-    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+    consent_txt    TEXT NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT consents_purpose_version_uq UNIQUE (purpose, policy_version)
 );
 
--- Serves "latest per purpose" (DISTINCT ON) directly; history uses its user_id prefix.
-CREATE INDEX user_consents_latest_idx
-    ON user_consents (user_id, purpose, created_at DESC, id DESC);
+-- Append-only consent log: one row per grant or withdrawal of a consent definition.
+CREATE TABLE user_consents (
+    id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id    UUID NOT NULL REFERENCES users(id),
+    consent_id BIGINT NOT NULL REFERENCES consents(id),
+    granted    BOOLEAN NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Serves both history and "latest per purpose" (which joins consents for the purpose).
+CREATE INDEX user_consents_user_idx ON user_consents (user_id, created_at DESC, id DESC);

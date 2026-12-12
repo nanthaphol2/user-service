@@ -20,9 +20,9 @@ pub enum AppError {
     /// The user does not exist or has been soft-deleted.
     #[error("resource not found")]
     NotFound,
-    /// The username is already taken by an active user.
-    #[error("username already taken")]
-    Conflict,
+    /// A unique value (username, consent purpose + version) is already taken.
+    #[error("{0}")]
+    Conflict(&'static str),
     /// Wrong username or password. Deliberately vague.
     #[error("invalid credentials")]
     Unauthorized,
@@ -46,7 +46,9 @@ pub enum AppError {
 impl From<RepoError> for AppError {
     fn from(error: RepoError) -> Self {
         match error {
-            RepoError::UsernameTaken => Self::Conflict,
+            RepoError::UsernameTaken => Self::Conflict("username already taken"),
+            RepoError::ConsentExists => Self::Conflict("consent already exists"),
+            RepoError::UnknownConsent => Self::Validation("unknown consent_id".to_owned()),
             RepoError::Backend(source) => Self::Internal(source),
         }
     }
@@ -62,7 +64,7 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, error) = match &self {
             Self::NotFound => (StatusCode::NOT_FOUND, self.to_string()),
-            Self::Conflict => (StatusCode::CONFLICT, self.to_string()),
+            Self::Conflict(message) => (StatusCode::CONFLICT, (*message).to_owned()),
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
             Self::Validation(message) => (StatusCode::UNPROCESSABLE_ENTITY, message.clone()),
             // axum's rejections already know their status (400, 415, 422, ...).
@@ -109,7 +111,7 @@ mod tests {
                 "resource not found",
             ),
             (
-                AppError::Conflict,
+                AppError::Conflict("username already taken"),
                 StatusCode::CONFLICT,
                 "username already taken",
             ),
@@ -143,7 +145,15 @@ mod tests {
     fn repo_errors_convert_to_app_errors() {
         assert!(matches!(
             AppError::from(RepoError::UsernameTaken),
-            AppError::Conflict
+            AppError::Conflict("username already taken")
+        ));
+        assert!(matches!(
+            AppError::from(RepoError::ConsentExists),
+            AppError::Conflict("consent already exists")
+        ));
+        assert!(matches!(
+            AppError::from(RepoError::UnknownConsent),
+            AppError::Validation(message) if message == "unknown consent_id"
         ));
         assert!(matches!(
             AppError::from(RepoError::Backend(anyhow::anyhow!("boom"))),

@@ -1,4 +1,7 @@
 //! HTTP routes and handlers for users, passwords, consents, and login.
+//!
+//! `POST /consents` has no authorisation here: the gateway in front of this
+//! service must restrict it to administrators.
 
 use std::sync::Arc;
 
@@ -13,10 +16,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    domain::{Consent, ConsentInput, ConsentPurpose, Password, User, Username},
+    domain::{
+        Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, NewConsent, Password,
+        User, Username,
+    },
     error::AppError,
     password::PasswordService,
-    repo::UserRepository,
+    repo::{RepoError, UserRepository},
 };
 
 /// Page size used when the client does not send `limit`.
@@ -117,6 +123,10 @@ pub struct LoginRequest {
 /// `::<R>` ("turbofish") picks the concrete repository type for each generic handler.
 pub fn router<R: UserRepository>(state: AppState<R>) -> Router {
     Router::new()
+        .route(
+            "/consents",
+            post(create_consent::<R>).get(list_consents::<R>),
+        )
         .route("/users", post(create_user::<R>).get(list_users::<R>))
         .route(
             "/users/{id}",
@@ -134,15 +144,43 @@ pub fn router<R: UserRepository>(state: AppState<R>) -> Router {
         .with_state(state)
 }
 
+/// `POST /consents`: add a consent definition.
+async fn create_consent<R: UserRepository>(
+    State(state): State<AppState<R>>,
+    AppJson(consent): AppJson<NewConsent>,
+) -> Result<(StatusCode, Json<ConsentDefinition>), AppError> {
+    let definition = state.repo.create_consent(&consent).await?;
+    Ok((StatusCode::CREATED, Json(definition)))
+}
+
+/// `GET /consents`: list every consent definition.
+async fn list_consents<R: UserRepository>(
+    State(state): State<AppState<R>>,
+) -> Result<Json<Vec<ConsentDefinition>>, AppError> {
+    Ok(Json(state.repo.list_consents().await?))
+}
+
 /// `POST /users`: register a user. The privacy policy must be among the granted consents.
+///
+/// Consent ids are resolved before the password is hashed, so invalid requests
+/// fail fast without paying for Argon2.
 async fn create_user<R: UserRepository>(
     State(state): State<AppState<R>>,
     AppJson(request): AppJson<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<User>), AppError> {
-    let privacy_granted = request
+    let ids: Vec<ConsentId> = request
         .consents
         .iter()
-        .any(|consent| consent.purpose == ConsentPurpose::PrivacyPolicy && consent.granted);
+        .map(|consent| consent.consent_id)
+        .collect();
+    let purposes = state.repo.consent_purposes(&ids).await?;
+    let mut privacy_granted = false;
+    for consent in &request.consents {
+        let purpose = purposes
+            .get(&consent.consent_id)
+            .ok_or(RepoError::UnknownConsent)?;
+        privacy_granted |= consent.granted && *purpose == ConsentPurpose::PrivacyPolicy;
+    }
     if !privacy_granted {
         return Err(AppError::Validation(
             "consent to privacy_policy is required".to_owned(),
@@ -322,9 +360,35 @@ mod tests {
 
     const PASSWORD: &str = "s3cret-pass";
 
-    /// Router on a fresh mock, plus a handle to the mock for direct inspection.
+    /// Consent definitions seeded by `app()`, in insertion order, so their ids are 1, 2, 3.
+    const SEEDED_CONSENTS: [(&str, &str); 3] = [
+        ("privacy_policy", "v1"),
+        ("marketing", "v2"),
+        ("analytics", "v2"),
+    ];
+    const PRIVACY_ID: i64 = 1;
+    const MARKETING_ID: i64 = 2;
+    const ANALYTICS_ID: i64 = 3;
+    /// No seeded definition has this id.
+    const UNKNOWN_CONSENT_ID: i64 = 999;
+
+    fn consent_body(purpose: &str, policy_version: &str) -> Value {
+        json!({
+            "purpose": purpose,
+            "policy_version": policy_version,
+            "consent_txt": format!("I agree to {purpose} {policy_version}"),
+        })
+    }
+
+    /// Router on a mock with `SEEDED_CONSENTS`, plus a handle to the mock for inspection.
     fn app() -> (Router, Arc<InMemoryRepo>) {
         let repo = Arc::new(InMemoryRepo::default());
+        for (purpose, policy_version) in SEEDED_CONSENTS {
+            let consent = serde_json::from_value(consent_body(purpose, policy_version))
+                .expect("seed consent is valid");
+            repo.insert_consent(&consent)
+                .expect("seed consents are unique");
+        }
         let passwords = PasswordService::new(test_params()).expect("password service builds");
         (router(AppState::new(Arc::clone(&repo), passwords)), repo)
     }
@@ -377,7 +441,7 @@ mod tests {
         json!({
             "username": username,
             "password": PASSWORD,
-            "consents": [{ "purpose": "privacy_policy", "policy_version": "v1", "granted": true }]
+            "consents": [{ "consent_id": PRIVACY_ID, "granted": true }]
         })
     }
 
@@ -402,10 +466,10 @@ mod tests {
     async fn post_consent(
         app: &Router,
         id: &str,
-        purpose: &str,
+        consent_id: i64,
         granted: bool,
     ) -> (StatusCode, Value) {
-        let body = json!({ "purpose": purpose, "policy_version": "v2", "granted": granted });
+        let body = json!({ "consent_id": consent_id, "granted": granted });
         send(
             app,
             Method::POST,
@@ -449,8 +513,8 @@ mod tests {
         let (app, _) = app();
         let consent_variants = [
             json!([]),
-            json!([{ "purpose": "marketing", "policy_version": "v1", "granted": true }]),
-            json!([{ "purpose": "privacy_policy", "policy_version": "v1", "granted": false }]),
+            json!([{ "consent_id": MARKETING_ID, "granted": true }]),
+            json!([{ "consent_id": PRIVACY_ID, "granted": false }]),
         ];
 
         for consents in consent_variants {
@@ -828,8 +892,8 @@ mod tests {
     async fn t24_current_consents_returns_latest_per_purpose() {
         let (app, _) = app();
         let id = create_user(&app, "alice").await;
-        post_consent(&app, &id, "marketing", true).await;
-        post_consent(&app, &id, "marketing", false).await;
+        post_consent(&app, &id, MARKETING_ID, true).await;
+        post_consent(&app, &id, MARKETING_ID, false).await;
 
         let (status, body) = send(&app, Method::GET, &format!("/users/{id}/consents"), None).await;
 
@@ -843,6 +907,11 @@ mod tests {
                 .map(|c| c["granted"].clone())
         };
         assert_eq!(granted_for("marketing"), Some(json!(false)));
+        assert!(
+            consents
+                .iter()
+                .all(|c| c["consent_txt"].is_string() && c["consent_id"].is_number())
+        );
         assert_eq!(granted_for("privacy_policy"), Some(json!(true)));
     }
 
@@ -863,8 +932,8 @@ mod tests {
     async fn t26_consent_history_lists_all_newest_first() {
         let (app, _) = app();
         let id = create_user(&app, "alice").await;
-        post_consent(&app, &id, "marketing", true).await;
-        post_consent(&app, &id, "marketing", false).await;
+        post_consent(&app, &id, MARKETING_ID, true).await;
+        post_consent(&app, &id, MARKETING_ID, false).await;
 
         let (status, body) = send(
             &app,
@@ -922,10 +991,12 @@ mod tests {
                 .map(Vec::len)
         };
 
-        let (grant_status, grant) = post_consent(&app, &id, "analytics", true).await;
-        let (withdraw_status, withdraw) = post_consent(&app, &id, "analytics", false).await;
+        let (grant_status, grant) = post_consent(&app, &id, ANALYTICS_ID, true).await;
+        let (withdraw_status, withdraw) = post_consent(&app, &id, ANALYTICS_ID, false).await;
 
         assert_eq!(grant_status, StatusCode::CREATED);
+        assert_eq!(grant["consent_id"], ANALYTICS_ID);
+        assert_eq!(grant["consent_txt"], "I agree to analytics v2");
         assert_eq!(grant["purpose"], "analytics");
         assert_eq!(grant["policy_version"], "v2");
         assert_eq!(grant["granted"], true);
@@ -940,16 +1011,18 @@ mod tests {
         let id = create_user(&app, "alice").await;
         let uri = format!("/users/{id}/consents");
         let invalid_bodies = [
-            json!({ "purpose": "selling_data", "policy_version": "v1", "granted": true }),
-            json!({ "purpose": "marketing", "policy_version": "", "granted": true }),
-            json!({ "purpose": "marketing", "policy_version": "v1" }),
+            json!({ "consent_id": "marketing", "granted": true }),
+            json!({ "consent_id": MARKETING_ID }),
         ];
 
+        let (unknown_status, unknown) = post_consent(&app, &id, UNKNOWN_CONSENT_ID, true).await;
         for body in invalid_bodies {
             let (status, _) = send(&app, Method::POST, &uri, Some(body.clone())).await;
 
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         }
+        assert_eq!(unknown_status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(unknown["error"], "unknown consent_id");
     }
 
     #[tokio::test]
@@ -958,7 +1031,7 @@ mod tests {
 
         for id in missing_and_deleted_ids(&app).await {
             assert_eq!(
-                post_consent(&app, &id, "marketing", true).await.0,
+                post_consent(&app, &id, MARKETING_ID, true).await.0,
                 StatusCode::NOT_FOUND
             );
         }
@@ -1009,5 +1082,118 @@ mod tests {
         let (status, _) = login(&app, "alice", PASSWORD).await;
 
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // ---- /consents ----
+
+    #[tokio::test]
+    async fn t35_create_consent_returns_definition() {
+        let (app, _) = app();
+
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            "/consents",
+            Some(consent_body("terms", "v1")),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["id"], 4);
+        assert_eq!(body["purpose"], "terms");
+        assert_eq!(body["policy_version"], "v1");
+        assert_eq!(body["consent_txt"], "I agree to terms v1");
+        assert!(body["created_at"].is_string() && body["updated_at"].is_string());
+    }
+
+    #[tokio::test]
+    async fn t36_create_consent_rejects_duplicate_purpose_and_version() {
+        let (app, _) = app();
+
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            "/consents",
+            Some(consent_body("privacy_policy", "v1")),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "consent already exists");
+    }
+
+    #[tokio::test]
+    async fn t37_create_consent_rejects_invalid_input() {
+        let (app, _) = app();
+        let mut blank_text = consent_body("terms", "v1");
+        blank_text["consent_txt"] = json!("   ");
+        let invalid_bodies = [
+            blank_text,
+            consent_body("selling_data", "v1"),
+            consent_body("terms", ""),
+            json!({ "purpose": "terms", "policy_version": "v1" }),
+        ];
+
+        for body in invalid_bodies {
+            let (status, _) = send(&app, Method::POST, "/consents", Some(body.clone())).await;
+
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn t38_list_consents_orders_by_purpose_then_newest() {
+        let (app, _) = app();
+        send(
+            &app,
+            Method::POST,
+            "/consents",
+            Some(consent_body("marketing", "v3")),
+        )
+        .await;
+
+        let (status, body) = send(&app, Method::GET, "/consents", None).await;
+
+        assert_eq!(status, StatusCode::OK);
+        let listed: Vec<(&str, &str)> = body
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|c| {
+                let purpose = c["purpose"].as_str().expect("purpose");
+                (purpose, c["policy_version"].as_str().expect("version"))
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("analytics", "v2"),
+                ("marketing", "v3"),
+                ("marketing", "v2"),
+                ("privacy_policy", "v1")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn t39_create_user_rejects_unknown_consent_id() {
+        let (app, _) = app();
+        let body = json!({
+            "username": "alice",
+            "password": PASSWORD,
+            "consents": [
+                { "consent_id": PRIVACY_ID, "granted": true },
+                { "consent_id": UNKNOWN_CONSENT_ID, "granted": true }
+            ]
+        });
+
+        let (status, response) = send(&app, Method::POST, "/users", Some(body)).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response["error"], "unknown consent_id");
+        assert_eq!(
+            login(&app, "alice", PASSWORD).await.0,
+            StatusCode::UNAUTHORIZED
+        );
     }
 }
