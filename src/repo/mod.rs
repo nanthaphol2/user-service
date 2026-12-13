@@ -8,8 +8,8 @@ use std::{collections::HashMap, future::Future};
 use uuid::Uuid;
 
 use crate::domain::{
-    Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, NewConsent, User,
-    UserCredentials, Username,
+    Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, NewConsent, RoleName,
+    User, UserCredentials, Username,
 };
 
 #[cfg(test)]
@@ -28,6 +28,9 @@ pub enum RepoError {
     /// A referenced `consent_id` does not exist.
     #[error("unknown consent_id")]
     UnknownConsent,
+    /// A role name is not in the `roles` catalog.
+    #[error("unknown role")]
+    UnknownRole,
     /// Any other storage failure.
     #[error(transparent)]
     Backend(#[from] anyhow::Error),
@@ -35,6 +38,29 @@ pub enum RepoError {
 
 /// Shorthand for repository results.
 pub type RepoResult<T> = Result<T, RepoError>;
+
+/// Shared outcome rule for role operations, used by every implementation.
+///
+/// # Arguments
+///
+/// * `user_exists` - Whether the target user exists and is not soft-deleted.
+/// * `role_exists` - Whether the role name is in the catalog.
+///
+/// # Returns
+///
+/// `Ok(None)` for a missing user (checked first, so it wins over an unknown
+/// role), and `Ok(Some(()))` when both exist.
+///
+/// # Errors
+///
+/// Returns `RepoError::UnknownRole` if the user exists but the role does not.
+fn role_target_outcome(user_exists: bool, role_exists: bool) -> RepoResult<Option<()>> {
+    match (user_exists, role_exists) {
+        (false, _) => Ok(None),
+        (true, false) => Err(RepoError::UnknownRole),
+        (true, true) => Ok(Some(())),
+    }
+}
 
 /// Persistence operations for users and their PDPA consents.
 ///
@@ -64,7 +90,7 @@ pub trait UserRepository: Send + Sync + 'static {
         ids: &[ConsentId],
     ) -> impl Future<Output = RepoResult<HashMap<ConsentId, ConsentPurpose>>> + Send;
 
-    /// Insert a user and their initial consents atomically.
+    /// Insert a user, their initial consents and the `DEFAULT_ROLE` atomically.
     ///
     /// # Errors
     ///
@@ -149,4 +175,63 @@ pub trait UserRepository: Send + Sync + 'static {
         user_id: Uuid,
         consent: &ConsentInput,
     ) -> impl Future<Output = RepoResult<Option<Consent>>> + Send;
+
+    /// Role names held by a user, sorted by name. Returns `None` if the user does not exist.
+    fn user_roles(
+        &self,
+        id: Uuid,
+    ) -> impl Future<Output = RepoResult<Option<Vec<RoleName>>>> + Send;
+
+    /// Give a user a role. Assigning a role the user already holds is a no-op.
+    ///
+    /// Returns `None` if the user does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns `RepoError::UnknownRole` if the role is not in the catalog.
+    fn assign_role(
+        &self,
+        id: Uuid,
+        role: &RoleName,
+    ) -> impl Future<Output = RepoResult<Option<()>>> + Send;
+
+    /// Take a role away from a user. Revoking a role the user lacks is a no-op.
+    ///
+    /// Returns `None` if the user does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns `RepoError::UnknownRole` if the role is not in the catalog.
+    fn revoke_role(
+        &self,
+        id: Uuid,
+        role: &RoleName,
+    ) -> impl Future<Output = RepoResult<Option<()>>> + Send;
+
+    /// Whether a user holds a role. Returns `None` if the user does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns `RepoError::UnknownRole` if the role is not in the catalog.
+    fn has_role(
+        &self,
+        id: Uuid,
+        role: &RoleName,
+    ) -> impl Future<Output = RepoResult<Option<bool>>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_target_outcome_prefers_missing_user_over_unknown_role() {
+        assert!(matches!(role_target_outcome(false, false), Ok(None)));
+        assert!(matches!(role_target_outcome(false, true), Ok(None)));
+        assert!(matches!(
+            role_target_outcome(true, false),
+            Err(RepoError::UnknownRole)
+        ));
+        assert!(matches!(role_target_outcome(true, true), Ok(Some(()))));
+    }
 }

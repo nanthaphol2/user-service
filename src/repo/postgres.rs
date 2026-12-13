@@ -6,10 +6,10 @@ use anyhow::Context;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{RepoError, RepoResult, UserRepository};
+use super::{RepoError, RepoResult, UserRepository, role_target_outcome};
 use crate::domain::{
-    Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, NewConsent, User,
-    UserCredentials, Username,
+    Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, DEFAULT_ROLE, NewConsent,
+    RoleName, User, UserCredentials, Username,
 };
 
 /// Unique index on active usernames (see `migrations/0001_init.sql`).
@@ -46,6 +46,22 @@ macro_rules! consent_columns {
 macro_rules! consent_join {
     () => {
         " JOIN consents c ON c.id = uc.consent_id"
+    };
+}
+
+/// CTE prefix for role statements: `u` is the active user `$1` (no row if missing
+/// or deleted) and `r` is the catalog role named `$2` (no row if unknown).
+macro_rules! role_target {
+    () => {
+        "WITH u AS (SELECT id FROM users WHERE id = $1 AND deleted_at IS NULL), \
+         r AS (SELECT id FROM roles WHERE name = $2)"
+    };
+}
+
+/// Flags selected after `role_target!()`, fed to `role_target_outcome`.
+macro_rules! role_target_flags {
+    () => {
+        " SELECT EXISTS (SELECT 1 FROM u), EXISTS (SELECT 1 FROM r)"
     };
 }
 
@@ -103,6 +119,24 @@ impl PgUserRepository {
         }
         let consents = sqlx::query_as(sql).bind(id).fetch_all(&self.pool).await?;
         Ok(Some(consents))
+    }
+
+    /// Run a `role_target!()` statement that ends in `role_target_flags!()`.
+    ///
+    /// The data-modifying CTE in `sql` runs in the same round trip as the
+    /// existence checks; it simply affects no rows when `u` or `r` is empty.
+    async fn modify_role(
+        &self,
+        sql: &'static str,
+        id: Uuid,
+        role: &RoleName,
+    ) -> RepoResult<Option<()>> {
+        let (user_exists, role_exists): (bool, bool) = sqlx::query_as(sql)
+            .bind(id)
+            .bind(role)
+            .fetch_one(&self.pool)
+            .await?;
+        role_target_outcome(user_exists, role_exists)
     }
 }
 
@@ -182,6 +216,20 @@ impl UserRepository for PgUserRepository {
         .bind(&granted)
         .execute(&mut *tx)
         .await?;
+
+        let assigned = sqlx::query(
+            "INSERT INTO user_roles (user_id, role_id) SELECT $1, id FROM roles WHERE name = $2",
+        )
+        .bind(user.id)
+        .bind(DEFAULT_ROLE)
+        .execute(&mut *tx)
+        .await?;
+        // Fail loudly (and roll back) rather than create a user with no role.
+        if assigned.rows_affected() != 1 {
+            return Err(
+                anyhow::anyhow!("default role {DEFAULT_ROLE:?} is missing from roles").into(),
+            );
+        }
 
         tx.commit().await?;
         Ok(user)
@@ -318,5 +366,62 @@ impl UserRepository for PgUserRepository {
         .bind(consent.granted)
         .fetch_optional(&self.pool)
         .await?)
+    }
+
+    async fn user_roles(&self, id: Uuid) -> RepoResult<Option<Vec<RoleName>>> {
+        // One round trip: no row means the user is missing; otherwise the
+        // ARRAY subquery collects their role names (an empty array if none).
+        Ok(sqlx::query_scalar(
+            "SELECT ARRAY(SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
+             WHERE ur.user_id = u.id ORDER BY r.name) \
+             FROM users u WHERE u.id = $1 AND u.deleted_at IS NULL",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    async fn assign_role(&self, id: Uuid, role: &RoleName) -> RepoResult<Option<()>> {
+        // The primary key plus ON CONFLICT DO NOTHING makes re-assigning a no-op.
+        self.modify_role(
+            concat!(
+                role_target!(),
+                ", ins AS (INSERT INTO user_roles (user_id, role_id) \
+                 SELECT u.id, r.id FROM u, r ON CONFLICT DO NOTHING)",
+                role_target_flags!()
+            ),
+            id,
+            role,
+        )
+        .await
+    }
+
+    async fn revoke_role(&self, id: Uuid, role: &RoleName) -> RepoResult<Option<()>> {
+        self.modify_role(
+            concat!(
+                role_target!(),
+                ", del AS (DELETE FROM user_roles \
+                 WHERE user_id IN (SELECT id FROM u) AND role_id IN (SELECT id FROM r))",
+                role_target_flags!()
+            ),
+            id,
+            role,
+        )
+        .await
+    }
+
+    async fn has_role(&self, id: Uuid, role: &RoleName) -> RepoResult<Option<bool>> {
+        // The third flag is an index-only lookup on the (user_id, role_id) primary key.
+        let (user_exists, role_exists, held): (bool, bool, bool) = sqlx::query_as(concat!(
+            role_target!(),
+            role_target_flags!(),
+            ", EXISTS (SELECT 1 FROM user_roles \
+             WHERE user_id = $1 AND role_id IN (SELECT id FROM r))"
+        ))
+        .bind(id)
+        .bind(role)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(role_target_outcome(user_exists, role_exists)?.map(|()| held))
     }
 }

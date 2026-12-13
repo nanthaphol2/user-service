@@ -316,6 +316,41 @@ pub struct Consent {
     pub created_at: DateTime<Utc>,
 }
 
+/// Role every new user receives at registration.
+pub const DEFAULT_ROLE: &str = "buyer";
+
+/// Name of a role in the `roles` catalog, e.g. `"buyer"`.
+///
+/// Not validated here: validity depends on the catalog, so repositories report
+/// names that are not in it as `RepoError::UnknownRole`. `transparent` makes it a
+/// plain string in JSON and `TEXT` in Postgres.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, sqlx::Type,
+)]
+#[serde(transparent)]
+#[sqlx(transparent)]
+pub struct RoleName(String);
+
+// `AsRef<str>` lets callers borrow the name as `&str` (like `str(name)` without a copy).
+impl AsRef<str> for RoleName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for RoleName {
+    fn from(name: &str) -> Self {
+        Self(name.to_owned())
+    }
+}
+
+/// Response of `GET /users/{id}/roles/{role}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RoleCheck {
+    /// Whether the user currently holds the role.
+    pub has_role: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use secrecy::ExposeSecret;
@@ -416,5 +451,22 @@ mod tests {
             ConsentPurpose::try_from("unknown".to_owned()),
             Err(DomainError::UnknownConsentPurpose)
         );
+    }
+
+    #[test]
+    fn role_name_is_a_plain_json_string() {
+        let role: RoleName = serde_json::from_str(r#""seller""#).expect("valid");
+        assert_eq!(role, RoleName::from("seller"));
+        assert_eq!(role.as_ref(), "seller");
+        assert_eq!(
+            serde_json::to_string(&role).expect("serializable"),
+            r#""seller""#
+        );
+    }
+
+    #[test]
+    fn role_check_serializes_as_has_role_object() {
+        let json = serde_json::to_value(RoleCheck { has_role: true }).expect("serializable");
+        assert_eq!(json, serde_json::json!({ "has_role": true }));
     }
 }

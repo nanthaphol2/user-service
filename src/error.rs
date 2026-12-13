@@ -49,6 +49,7 @@ impl From<RepoError> for AppError {
             RepoError::UsernameTaken => Self::Conflict("username already taken"),
             RepoError::ConsentExists => Self::Conflict("consent already exists"),
             RepoError::UnknownConsent => Self::Validation("unknown consent_id".to_owned()),
+            RepoError::UnknownRole => Self::Validation("unknown role".to_owned()),
             RepoError::Backend(source) => Self::Internal(source),
         }
     }
@@ -154,6 +155,10 @@ mod tests {
         assert!(matches!(
             AppError::from(RepoError::UnknownConsent),
             AppError::Validation(message) if message == "unknown consent_id"
+        ));
+        assert!(matches!(
+            AppError::from(RepoError::UnknownRole),
+            AppError::Validation(message) if message == "unknown role"
         ));
         assert!(matches!(
             AppError::from(RepoError::Backend(anyhow::anyhow!("boom"))),

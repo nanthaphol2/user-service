@@ -1,7 +1,7 @@
-//! HTTP routes and handlers for users, passwords, consents, and login.
+//! HTTP routes and handlers for users, passwords, consents, roles, and login.
 //!
-//! `POST /consents` has no authorisation here: the gateway in front of this
-//! service must restrict it to administrators.
+//! `POST /consents` and role assignment/revocation have no authorisation here:
+//! the gateway in front of this service must restrict them to administrators.
 
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::{
     domain::{
         Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, NewConsent, Password,
-        User, Username,
+        RoleCheck, RoleName, User, Username,
     },
     error::AppError,
     password::PasswordService,
@@ -110,6 +110,12 @@ pub struct ChangePasswordRequest {
     new_password: Password,
 }
 
+/// Body of `POST /users/{id}/roles`.
+#[derive(Debug, Deserialize)]
+pub struct AssignRoleRequest {
+    role: RoleName,
+}
+
 /// Body of `POST /auth/login`.
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
@@ -140,6 +146,14 @@ pub fn router<R: UserRepository>(state: AppState<R>) -> Router {
             get(current_consents::<R>).post(add_consent::<R>),
         )
         .route("/users/{id}/consents/history", get(consent_history::<R>))
+        .route(
+            "/users/{id}/roles",
+            get(list_roles::<R>).post(assign_role::<R>),
+        )
+        .route(
+            "/users/{id}/roles/{role}",
+            get(check_role::<R>).delete(revoke_role::<R>),
+        )
         .route("/auth/login", post(login::<R>))
         .with_state(state)
 }
@@ -321,6 +335,56 @@ async fn add_consent<R: UserRepository>(
     Ok((StatusCode::CREATED, Json(recorded)))
 }
 
+/// Turn an idempotent role change into 204, or 404 if the user does not exist.
+fn role_change_response(outcome: Option<()>) -> Result<StatusCode, AppError> {
+    outcome
+        .map(|()| StatusCode::NO_CONTENT)
+        .ok_or(AppError::NotFound)
+}
+
+/// `GET /users/{id}/roles`: role names the user holds, sorted.
+async fn list_roles<R: UserRepository>(
+    State(state): State<AppState<R>>,
+    AppPath(id): AppPath<Uuid>,
+) -> Result<Json<Vec<RoleName>>, AppError> {
+    state
+        .repo
+        .user_roles(id)
+        .await?
+        .map(Json)
+        .ok_or(AppError::NotFound)
+}
+
+/// `POST /users/{id}/roles`: give the user a role (no-op if already held).
+async fn assign_role<R: UserRepository>(
+    State(state): State<AppState<R>>,
+    AppPath(id): AppPath<Uuid>,
+    AppJson(request): AppJson<AssignRoleRequest>,
+) -> Result<StatusCode, AppError> {
+    role_change_response(state.repo.assign_role(id, &request.role).await?)
+}
+
+/// `DELETE /users/{id}/roles/{role}`: take a role away (no-op if not held).
+async fn revoke_role<R: UserRepository>(
+    State(state): State<AppState<R>>,
+    AppPath((id, role)): AppPath<(Uuid, RoleName)>,
+) -> Result<StatusCode, AppError> {
+    role_change_response(state.repo.revoke_role(id, &role).await?)
+}
+
+/// `GET /users/{id}/roles/{role}`: whether the user holds the role.
+async fn check_role<R: UserRepository>(
+    State(state): State<AppState<R>>,
+    AppPath((id, role)): AppPath<(Uuid, RoleName)>,
+) -> Result<Json<RoleCheck>, AppError> {
+    state
+        .repo
+        .has_role(id, &role)
+        .await?
+        .map(|has_role| Json(RoleCheck { has_role }))
+        .ok_or(AppError::NotFound)
+}
+
 /// `POST /auth/login`: verify credentials and return the user.
 ///
 /// Unknown users still go through a full hash check, so timing does not reveal
@@ -477,6 +541,32 @@ mod tests {
             Some(body),
         )
         .await
+    }
+
+    async fn assign(app: &Router, id: &str, role: &str) -> StatusCode {
+        let body = json!({ "role": role });
+        send(app, Method::POST, &format!("/users/{id}/roles"), Some(body))
+            .await
+            .0
+    }
+
+    async fn revoke(app: &Router, id: &str, role: &str) -> StatusCode {
+        send(
+            app,
+            Method::DELETE,
+            &format!("/users/{id}/roles/{role}"),
+            None,
+        )
+        .await
+        .0
+    }
+
+    async fn list_roles(app: &Router, id: &str) -> (StatusCode, Value) {
+        send(app, Method::GET, &format!("/users/{id}/roles"), None).await
+    }
+
+    async fn check_role(app: &Router, id: &str, role: &str) -> (StatusCode, Value) {
+        send(app, Method::GET, &format!("/users/{id}/roles/{role}"), None).await
     }
 
     fn unknown_id() -> String {
@@ -1195,5 +1285,115 @@ mod tests {
             login(&app, "alice", PASSWORD).await.0,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    // ---- roles ----
+
+    #[tokio::test]
+    async fn t40_new_user_has_default_buyer_role() {
+        let (app, _) = app();
+        let id = create_user(&app, "alice").await;
+
+        let (status, body) = list_roles(&app, &id).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!(["buyer"]));
+    }
+
+    #[tokio::test]
+    async fn t41_assign_role_is_idempotent() {
+        let (app, _) = app();
+        let id = create_user(&app, "alice").await;
+
+        let first = assign(&app, &id, "seller").await;
+        let second = assign(&app, &id, "seller").await;
+
+        assert_eq!(first, StatusCode::NO_CONTENT);
+        assert_eq!(second, StatusCode::NO_CONTENT);
+        assert_eq!(list_roles(&app, &id).await.1, json!(["buyer", "seller"]));
+    }
+
+    #[tokio::test]
+    async fn t42_assign_role_rejects_unknown_role_and_missing_field() {
+        let (app, _) = app();
+        let id = create_user(&app, "alice").await;
+        let uri = format!("/users/{id}/roles");
+
+        let unknown = assign(&app, &id, "superuser").await;
+        let (missing, _) = send(&app, Method::POST, &uri, Some(json!({}))).await;
+
+        assert_eq!(unknown, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(missing, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(list_roles(&app, &id).await.1, json!(["buyer"]));
+    }
+
+    #[tokio::test]
+    async fn t43_role_endpoints_missing_or_deleted_user_is_not_found() {
+        let (app, _) = app();
+
+        for id in missing_and_deleted_ids(&app).await {
+            assert_eq!(list_roles(&app, &id).await.0, StatusCode::NOT_FOUND);
+            assert_eq!(assign(&app, &id, "seller").await, StatusCode::NOT_FOUND);
+            assert_eq!(revoke(&app, &id, "buyer").await, StatusCode::NOT_FOUND);
+            assert_eq!(
+                check_role(&app, &id, "buyer").await.0,
+                StatusCode::NOT_FOUND
+            );
+            // A missing user wins over an unknown role.
+            assert_eq!(
+                check_role(&app, &id, "superuser").await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn t44_check_role_reports_held_and_not_held() {
+        let (app, _) = app();
+        let id = create_user(&app, "alice").await;
+
+        let held = check_role(&app, &id, "buyer").await;
+        let not_held = check_role(&app, &id, "admin").await;
+
+        assert_eq!(held, (StatusCode::OK, json!({ "has_role": true })));
+        assert_eq!(not_held, (StatusCode::OK, json!({ "has_role": false })));
+    }
+
+    #[tokio::test]
+    async fn t45_check_role_rejects_unknown_role() {
+        let (app, _) = app();
+        let id = create_user(&app, "alice").await;
+
+        let (status, body) = check_role(&app, &id, "superuser").await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"], "unknown role");
+    }
+
+    #[tokio::test]
+    async fn t46_revoke_role_is_idempotent() {
+        let (app, _) = app();
+        let id = create_user(&app, "alice").await;
+
+        let first = revoke(&app, &id, "buyer").await;
+        let second = revoke(&app, &id, "buyer").await;
+
+        assert_eq!(first, StatusCode::NO_CONTENT);
+        assert_eq!(second, StatusCode::NO_CONTENT);
+        assert_eq!(
+            check_role(&app, &id, "buyer").await.1,
+            json!({ "has_role": false })
+        );
+        assert_eq!(list_roles(&app, &id).await.1, json!([]));
+    }
+
+    #[tokio::test]
+    async fn t47_revoke_role_rejects_unknown_role() {
+        let (app, _) = app();
+        let id = create_user(&app, "alice").await;
+
+        let status = revoke(&app, &id, "superuser").await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 }

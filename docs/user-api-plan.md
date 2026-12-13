@@ -9,6 +9,11 @@ Decisions confirmed with the user:
 - **Migration:** `0001_init.sql` is edited in place because nothing is deployed yet. Dev databases must be reset.
 - **Auth scope:** CRUD plus `POST /auth/login`, which verifies credentials and returns the user. The service does not issue JWTs; a gateway or auth service handles that.
 - **Soft delete:** sets `deleted_at`. A partial unique index frees the username for reuse, and the deleted row stays as it is.
+- **Roles:** a `roles` catalog table with the default roles `buyer`, `seller` and `admin`, plus a `user_roles` link table, so one user can hold several roles. Role names are data, not a Rust enum.
+- **Role management:** assign, revoke and list APIs, plus a check API that answers "does this user have this role?".
+- **Default role:** every new user gets `buyer`, inserted in the same transaction as `POST /users`.
+- **Role check response:** `200 {"has_role": true|false}`. A missing or soft-deleted user returns 404, and a role name that is not in the catalog returns 422.
+- **Roles migration:** a new `0002_roles.sql` (not an edit of `0001`), because `0001` is already committed and has run on dev databases, and sqlx rejects a changed checksum.
 
 ## Dependencies (`cargo add`)
 - `argon2`: Argon2id password hashing. Hashing runs in `spawn_blocking` because it is CPU-bound.
@@ -59,6 +64,30 @@ CREATE INDEX user_consents_user_idx ON user_consents (user_id, created_at DESC, 
 - `user_consents.consent_id` has no index of its own. Definitions are never deleted, so the FK never needs a reverse lookup.
 - `consents.updated_at` is set on insert. No endpoint updates a definition, so there is no trigger.
 
+## Database: `migrations/0002_roles.sql`
+```sql
+CREATE TABLE roles (
+    id         SMALLINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name       TEXT NOT NULL CONSTRAINT roles_name_uq UNIQUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO roles (name) VALUES ('buyer'), ('seller'), ('admin');
+
+CREATE TABLE user_roles (
+    user_id    UUID     NOT NULL REFERENCES users(id),
+    role_id    SMALLINT NOT NULL REFERENCES roles(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, role_id)   -- doubles as the index for the check and list queries
+);
+
+-- Backfill: existing users get the default role.
+INSERT INTO user_roles (user_id, role_id)
+SELECT u.id, r.id FROM users u CROSS JOIN roles r WHERE r.name = 'buyer';
+```
+- The composite primary key stops duplicate assignments, and `ON CONFLICT DO NOTHING` makes assign idempotent. It also makes the check an index-only lookup.
+- Role names are data, not a Rust enum. A new role is just an `INSERT` with no code change. There is no `/roles` CRUD endpoint, because nobody asked for one.
+- Soft delete leaves `user_roles` alone, the same way consents are kept. Every role query filters the user on `deleted_at IS NULL`.
+
 ## API
 | Method | Path | Body | Result |
 |---|---|---|---|
@@ -81,6 +110,17 @@ A `Consent` in the two GET responses holds `consent_id`, `purpose`, `policy_vers
 - `User` responses never include `password_hash`.
 - When the username is unknown, login still verifies against a dummy hash, so response timing does not reveal which usernames exist.
 
+### Roles
+| Method | Path | Body | Result |
+|---|---|---|---|
+| GET | `/users/{id}/roles` | none | 200 `["buyer", ...]` sorted by name / 404 |
+| POST | `/users/{id}/roles` | `{role}` | 204 (idempotent) / 404 user / 422 unknown role |
+| DELETE | `/users/{id}/roles/{role}` | none | 204 (idempotent, even if the user did not hold the role) / 404 / 422 |
+| GET | `/users/{id}/roles/{role}` | none | 200 `{"has_role": bool}` / 404 / 422 |
+
+- `POST /users` also inserts the `buyer` row. Response bodies are unchanged.
+- Assign and revoke have no auth in this service (the same as `POST /consents`), so the gateway must protect them. This matters most for granting `admin`.
+
 ## Module layout (`src/`)
 - `main.rs`: loads `.env`, initializes tracing, builds the `PgPool`, runs `sqlx::migrate!()`, builds the router with `TraceLayer`, `TimeoutLayer` and `CompressionLayer`, then serves.
 - `config.rs`: `Config { database_url: SecretString, bind_addr }` read from env. `PORT` holds only the port number (default 8080), and the server binds `0.0.0.0:PORT`.
@@ -100,6 +140,13 @@ A `Consent` in the two GET responses holds `consent_id`, `purpose`, `policy_vers
   - `create_user` inserts consents with `UNNEST($2::bigint[], $3::bool[])`. `add_consent` is a CTE that inserts from `users` and returns the joined row, so a missing user returns `None`.
   - `InMemoryRepo` also holds the consent catalog and enforces `(purpose, policy_version)` uniqueness.
 - `error.rs` maps `UsernameTaken` to `Conflict("username already taken")`, `ConsentExists` to `Conflict("consent already exists")` (both 409), and `UnknownConsent` to `Validation` (422, "unknown consent_id").
+- Roles changes:
+  - `domain.rs`: `RoleName(String)` newtype (`transparent` for serde and sqlx, with `as_str()`). It has no format validation of its own, because the catalog lookup decides validity (unknown means 422). Add `DEFAULT_ROLE: &str = "buyer"` and the response DTO `RoleCheck { has_role: bool }`. The request DTO `AssignRoleRequest { role: RoleName }` lives in `routes.rs` with the other request structs.
+  - `repo/mod.rs`: new `RepoError::UnknownRole` and four trait methods. All return `Ok(None)` when the user is missing or soft-deleted, and `Err(UnknownRole)` when the role is not in the catalog: `user_roles(id) -> Option<Vec<RoleName>>`, `assign_role(id, &RoleName) -> Option<()>`, `revoke_role(id, &RoleName) -> Option<()>` and `has_role(id, &RoleName) -> Option<bool>`. The `create_user` doc mentions the default role.
+  - `repo/postgres.rs`: a shared `role_target!()` CTE prefix (`WITH u AS (SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL), r AS (SELECT id FROM roles WHERE name=$2)`). Assign, revoke and check are each one round trip that also returns `EXISTS(u)` and `EXISTS(r)`. A private helper `resolve_target(user_exists, role_exists) -> RepoResult<Option<()>>` maps the two flags to `None`, `UnknownRole` or `Some(())`, and all three methods reuse it. `user_roles` reuses `is_active`, then selects the names ordered by name. `create_user` adds `INSERT INTO user_roles (user_id, role_id) SELECT $1, id FROM roles WHERE name = $2` inside its transaction. If `rows_affected() != 1` it returns a `Backend` error, so a missing seed fails loudly instead of creating a user with no role.
+  - `repo/memory.rs`: `InMemoryRepo` gets a role catalog seeded with buyer, seller and admin, and `StoredUser.roles: BTreeSet<RoleName>` (sorted and deduplicated). `create_user` inserts `buyer`, and the four methods follow the same `None`/`UnknownRole` contract.
+  - `error.rs`: `RepoError::UnknownRole` maps to `AppError::Validation("unknown role")` (422).
+  - `routes.rs`: routes `/users/{id}/roles` (get, post) and `/users/{id}/roles/{role}` (get, delete). The handlers are generic over `R: UserRepository`, use `AppPath<(Uuid, RoleName)>`, and use `.ok_or(AppError::NotFound)` like the existing handlers.
 - `routes.rs`: `router<R>(AppState<R>)` and the handlers. Each handler returns `Result<impl IntoResponse, AppError>`. `POST /consents` and `GET /consents` are new. `create_user` resolves the submitted ids with `consent_purposes`, rejects unknown ids, then checks the privacy-policy rule against the resolved purposes.
 
 ## Tests (`#[cfg(test)]`)
@@ -156,13 +203,28 @@ Setup:
 | 37 | POST `/consents` | blank `consent_txt` / unknown purpose / blank `policy_version` | 422 |
 | 38 | GET `/consents` | two definitions seeded | 200 list with both |
 | 39 | POST `/users` | unknown `consent_id` | 422 |
+| 40 | GET `/users/{id}/roles` | freshly registered user | 200 `["buyer"]` |
+| 41 | POST `/users/{id}/roles` | assign `seller`, then assign it again | 204 both times; list is `["buyer","seller"]` (no duplicate) |
+| 42 | POST `/users/{id}/roles` | unknown role / missing `role` field | 422 |
+| 43 | GET, POST, DELETE `/users/{id}/roles[...]` | unknown / soft-deleted user | 404 |
+| 44 | GET `/users/{id}/roles/{role}` | `buyer` / `admin` | `{"has_role":true}` / `{"has_role":false}` |
+| 45 | GET `/users/{id}/roles/{role}` | unknown role | 422 |
+| 46 | DELETE `/users/{id}/roles/{role}` | revoke `buyer`, then revoke again | 204 both times; check returns `false` |
+| 47 | DELETE `/users/{id}/roles/{role}` | unknown role | 422 |
 
 ### Error-mapping unit tests (`error.rs`)
 - Each `AppError` variant maps to the right status code and returns a JSON `{error}` body.
 - `Internal` returns 500 with a generic message, and the inner error text is not leaked.
+- `RepoError::UnknownRole` maps to `Validation` (422), added to the existing mapping test.
 - `RepoError::UsernameTaken` maps to `Conflict`. The sqlx unique violation (`23505`) to `UsernameTaken` mapping in `repo/postgres.rs` is covered by the Postgres smoke test.
 
 ## Verification
 1. Start Postgres with `docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=dev postgres:17`, then put `DATABASE_URL` in `.env` (and add `.env` to `.gitignore`). If a dev database already ran the old `0001_init.sql`, drop and recreate it.
 2. Run `cargo build`, `cargo clippy -- -D warnings`, `cargo fmt --check` and `cargo test`.
 3. Smoke-test with `cargo run` plus curl: create the `privacy_policy` and `marketing` definitions with `POST /consents` (repeat one for 409), register with their ids (an unknown id gives 422), then login, list, add a consent and withdraw it, check history, delete (expect 204), GET (expect 404), and register the same username again (expect 201).
+4. Roles smoke test (confirm `0002_roles` applies on an existing dev database and that existing users were backfilled with `buyer`):
+   - Register a user, then `GET /users/{id}/roles` returns `["buyer"]`.
+   - Assign `seller`, then check `seller` returns `{"has_role":true}` and check `admin` returns `{"has_role":false}`.
+   - Assigning `superuser` returns 422.
+   - Revoke `seller`, then check it again and expect `false`.
+   - Delete the user, then the check returns 404.

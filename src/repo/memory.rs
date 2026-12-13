@@ -2,21 +2,35 @@
 //!
 //! It mirrors the Postgres semantics that the API relies on: case-insensitive
 //! uniqueness among active users only, soft delete, newest-first consents, and
-//! the consent catalog's unique `(purpose, policy_version)` and foreign key.
+//! the consent catalog's unique `(purpose, policy_version)` and foreign key,
+//! and the role catalog seeded by `migrations/0002_roles.sql`.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use super::{RepoError, RepoResult, UserRepository};
+use super::{RepoError, RepoResult, UserRepository, role_target_outcome};
 use crate::domain::{
-    Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, NewConsent, User,
-    UserCredentials, Username,
+    Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, DEFAULT_ROLE, NewConsent,
+    RoleName, User, UserCredentials, Username,
 };
+
+/// Role catalog, matching the seed rows in `migrations/0002_roles.sql`.
+const ROLE_CATALOG: [&str; 3] = ["buyer", "seller", "admin"];
+
+/// Apply `role_target_outcome` to a looked-up user (shared or mutable borrow).
+///
+/// # Errors
+///
+/// Returns `RepoError::UnknownRole` if the user exists but the role is not in the catalog.
+fn role_target<T>(user: Option<T>, role: &RoleName) -> RepoResult<Option<T>> {
+    let role_exists = ROLE_CATALOG.contains(&role.as_ref());
+    Ok(role_target_outcome(user.is_some(), role_exists)?.and(user))
+}
 
 /// A stored user row, including the fields hidden from the API.
 #[derive(Debug, Clone)]
@@ -27,6 +41,9 @@ pub struct StoredUser {
     pub password_hash: String,
     /// Soft-delete marker.
     pub deleted_at: Option<DateTime<Utc>>,
+    /// Held roles. A `BTreeSet` keeps them sorted and unique, like the
+    /// `(user_id, role_id)` primary key plus `ORDER BY name` in Postgres.
+    pub roles: BTreeSet<RoleName>,
 }
 
 /// A stored `user_consents` row.
@@ -225,6 +242,7 @@ impl UserRepository for InMemoryRepo {
                 user: user.clone(),
                 password_hash: password_hash.to_owned(),
                 deleted_at: None,
+                roles: BTreeSet::from([RoleName::from(DEFAULT_ROLE)]),
             },
         );
         for &consent in consents {
@@ -342,5 +360,28 @@ impl UserRepository for InMemoryRepo {
         }
         state.check_definitions(std::slice::from_ref(consent))?;
         Ok(Some(state.push_consent(user_id, *consent)))
+    }
+
+    async fn user_roles(&self, id: Uuid) -> RepoResult<Option<Vec<RoleName>>> {
+        Ok(self
+            .read()
+            .active(id)
+            .map(|row| row.roles.iter().cloned().collect()))
+    }
+
+    async fn assign_role(&self, id: Uuid, role: &RoleName) -> RepoResult<Option<()>> {
+        Ok(role_target(self.write().active_mut(id), role)?.map(|row| {
+            row.roles.insert(role.clone());
+        }))
+    }
+
+    async fn revoke_role(&self, id: Uuid, role: &RoleName) -> RepoResult<Option<()>> {
+        Ok(role_target(self.write().active_mut(id), role)?.map(|row| {
+            row.roles.remove(role);
+        }))
+    }
+
+    async fn has_role(&self, id: Uuid, role: &RoleName) -> RepoResult<Option<bool>> {
+        Ok(role_target(self.read().active(id), role)?.map(|row| row.roles.contains(role)))
     }
 }
