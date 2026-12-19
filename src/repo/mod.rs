@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::domain::{
     Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, NewConsent, RoleName,
-    User, UserCredentials, Username,
+    TenantId, User, UserCredentials, Username,
 };
 
 #[cfg(test)]
@@ -94,10 +94,11 @@ pub trait UserRepository: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns `RepoError::UsernameTaken` if an active user has the username.
+    /// Returns `RepoError::UsernameTaken` if an active user of `tenant_id` has the username.
     /// Returns `RepoError::UnknownConsent` if a `consent_id` does not exist.
     fn create_user(
         &self,
+        tenant_id: TenantId,
         username: &Username,
         password_hash: &str,
         consents: &[ConsentInput],
@@ -118,9 +119,11 @@ pub trait UserRepository: Send + Sync + 'static {
     /// Find an active user by id.
     fn find_user(&self, id: Uuid) -> impl Future<Output = RepoResult<Option<User>>> + Send;
 
-    /// Find an active user and their password hash by username (case-insensitive).
+    /// Find an active user of `tenant_id` and their password hash by username
+    /// (case-insensitive).
     fn find_credentials(
         &self,
+        tenant_id: TenantId,
         username: &str,
     ) -> impl Future<Output = RepoResult<Option<UserCredentials>>> + Send;
 
@@ -136,7 +139,8 @@ pub trait UserRepository: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns `RepoError::UsernameTaken` if another active user has the username.
+    /// Returns `RepoError::UsernameTaken` if another active user of the same tenant
+    /// has the username.
     fn update_username(
         &self,
         id: Uuid,

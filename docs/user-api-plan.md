@@ -14,6 +14,10 @@ Decisions confirmed with the user:
 - **Default role:** every new user gets `buyer`, inserted in the same transaction as `POST /users`.
 - **Role check response:** `200 {"has_role": true|false}`. A missing or soft-deleted user returns 404, and a role name that is not in the catalog returns 422.
 - **Roles migration:** a new `0002_roles.sql` (not an edit of `0001`), because `0001` is already committed and has run on dev databases, and sqlx rejects a changed checksum.
+- **Tenant:** `users.tenant_id` is a `UUID NOT NULL` column with no foreign key, because there is no tenant management and nobody asked for a `tenants` table. `POST /users` takes it as a required body field (the gateway protects the service, as with the other unauthenticated endpoints).
+- **Tenant uniqueness:** usernames are unique per tenant, so the same username can exist in two tenants. `POST /auth/login` therefore also takes `tenant_id`.
+- **Tenant scope:** `tenant_id` appears in the `User` response only. Other endpoints still look users up by `id` (UUID v7 is globally unique), and `GET /users` is not filtered by tenant.
+- **Tenant migration:** a new `0003_tenant_id.sql` (same reason as `0002`). Existing rows are backfilled with the nil UUID, so dev databases need no reset.
 
 ## Dependencies (`cargo add`)
 - `argon2`: Argon2id password hashing. Hashing runs in `spawn_blocking` because it is CPU-bound.
@@ -88,12 +92,27 @@ SELECT u.id, r.id FROM users u CROSS JOIN roles r WHERE r.name = 'buyer';
 - Role names are data, not a Rust enum. A new role is just an `INSERT` with no code change. There is no `/roles` CRUD endpoint, because nobody asked for one.
 - Soft delete leaves `user_roles` alone, the same way consents are kept. Every role query filters the user on `deleted_at IS NULL`.
 
+## Database: `migrations/0003_tenant_id.sql`
+```sql
+ALTER TABLE users ADD COLUMN tenant_id UUID;
+UPDATE users SET tenant_id = '00000000-0000-0000-0000-000000000000' WHERE tenant_id IS NULL;
+ALTER TABLE users ALTER COLUMN tenant_id SET NOT NULL;
+
+DROP INDEX users_username_active_uq;
+CREATE UNIQUE INDEX users_username_active_uq
+    ON users (tenant_id, lower(username)) WHERE deleted_at IS NULL;
+```
+- The column is added nullable, backfilled, then made `NOT NULL`, so the migration works on a database that already has users.
+- There is no column default, so an insert that forgets the tenant fails loudly.
+- The index keeps its name, so the `USERNAME_UNIQUE` constant in `repo/postgres.rs` and the `23505` mapping stay valid.
+- `PATCH /users/{id}` needs no SQL change: the index is per tenant, so a rename only conflicts inside the user's own tenant.
+
 ## API
 | Method | Path | Body | Result |
 |---|---|---|---|
 | POST | `/consents` | `{purpose, policy_version, consent_txt}` | 201 `ConsentDefinition` / 409 if `(purpose, policy_version)` exists / 422 on blank text. Has no auth in this service, so the gateway must protect it. |
 | GET | `/consents` | none | 200 list of definitions, ordered by `purpose, created_at DESC` |
-| POST | `/users` | `{username, password, consents:[{consent_id, granted}]}` | 201 `User`. 422 if a `consent_id` does not exist. Rejected unless a `privacy_policy` consent is granted. The user and consent rows are inserted in one transaction. |
+| POST | `/users` | `{tenant_id, username, password, consents:[{consent_id, granted}]}` | 201 `User`. 409 if the username is taken in that tenant. 422 if `tenant_id` is missing or not a UUID, or if a `consent_id` does not exist. Rejected unless a `privacy_policy` consent is granted. The user and consent rows are inserted in one transaction. |
 | GET | `/users?limit=&after=` | none | 200 `{items, next_cursor}`. Keyset pagination on `id`, active users only. |
 | GET | `/users/{id}` | none | 200 `User` / 404 |
 | PATCH | `/users/{id}` | `{username}` | 200 `User` / 409 if the username is taken |
@@ -104,8 +123,9 @@ SELECT u.id, r.id FROM users u CROSS JOIN roles r WHERE r.name = 'buyer';
 | POST | `/users/{id}/consents` | `{consent_id, granted}` | 201. Appends a row (grant or withdraw). 422 if `consent_id` is unknown. |
 
 A `Consent` in the two GET responses holds `consent_id`, `purpose`, `policy_version`, `consent_txt`, `granted` and `created_at`, joined from `consents`.
-| POST | `/auth/login` | `{username, password}` | 200 `User` / 401 |
+| POST | `/auth/login` | `{tenant_id, username, password}` | 200 `User` / 401 (also for a wrong tenant) / 422 on a missing `tenant_id` |
 
+- A `User` response holds `id`, `tenant_id`, `username`, `created_at` and `updated_at`.
 - Every user query filters on `deleted_at IS NULL`, so a soft-deleted user looks like a 404 everywhere.
 - `User` responses never include `password_hash`.
 - When the username is unknown, login still verifies against a dummy hash, so response timing does not reveal which usernames exist.
@@ -147,6 +167,12 @@ A `Consent` in the two GET responses holds `consent_id`, `purpose`, `policy_vers
   - `repo/memory.rs`: The role catalog is a `ROLE_CATALOG: [&str; 3]` const that matches the migration's seed rows, so `InMemoryRepo::default()` needs no seeding. `StoredUser.roles: BTreeSet<RoleName>` keeps roles sorted and deduplicated. `create_user` inserts `buyer`. A generic helper `role_target(user: Option<T>, role) -> RepoResult<Option<T>>` applies `role_target_outcome` to either `active(id)` or `active_mut(id)`, so the four methods share it.
   - `error.rs`: `RepoError::UnknownRole` maps to `AppError::Validation("unknown role")` (422).
   - `routes.rs`: routes `/users/{id}/roles` (get, post) and `/users/{id}/roles/{role}` (get, delete). The handlers are generic over `R: UserRepository`, use `AppPath<(Uuid, RoleName)>`, and use `.ok_or(AppError::NotFound)` like the existing handlers. Assign and revoke share `role_change_response(Option<()>)`, which returns 204 or 404. The module doc notes that role assignment and revocation, like `POST /consents`, must be restricted by the gateway.
+- Tenant changes:
+  - `domain.rs`: `TenantId(Uuid)` newtype (`transparent` for serde and sqlx, `Copy`), following the `ConsentId` pattern, so a tenant id cannot be mixed up with a user id. `User` gains `pub tenant_id: TenantId`.
+  - `repo/mod.rs`: `create_user(tenant_id, username, password_hash, consents)` and `find_credentials(tenant_id, username)`. The doc comments say usernames are unique per tenant.
+  - `repo/postgres.rs`: `user_columns!()` adds `tenant_id`. The insert becomes `INSERT INTO users (id, tenant_id, username, password_hash)`, and the credentials lookup adds `AND tenant_id = $1`.
+  - `repo/memory.rs`: `username_taken` also compares `tenant_id` (for a rename it uses the target user's own tenant), and `find_credentials` filters on it.
+  - `routes.rs`: `CreateUserRequest` and `LoginRequest` gain `tenant_id: TenantId`. A missing or non-UUID value gives 422 through the existing `AppJson` rejection. The login timing protection (dummy hash) is unchanged.
 - `routes.rs`: `router<R>(AppState<R>)` and the handlers. Each handler returns `Result<impl IntoResponse, AppError>`. `POST /consents` and `GET /consents` are new. `create_user` resolves the submitted ids with `consent_purposes`, rejects unknown ids, then checks the privacy-policy rule against the resolved purposes.
 
 ## Tests (`#[cfg(test)]`)
@@ -215,6 +241,15 @@ Setup:
 | 45 | GET `/users/{id}/roles/{role}` | unknown role | 422 |
 | 46 | DELETE `/users/{id}/roles/{role}` | revoke `buyer`, then revoke again | 204 both times; check returns `false` |
 | 47 | DELETE `/users/{id}/roles/{role}` | unknown role | 422 |
+| 48 | POST `/users` | missing or non-UUID `tenant_id` | 422 |
+| 49 | POST `/users` | same username in two different tenants | 201 both times |
+| 50 | POST `/auth/login` | right password, wrong tenant | 401, same body as #32 |
+| 51 | POST `/auth/login` | missing `tenant_id` | 422 |
+| 52 | PATCH `/users/{id}` | username already used in another tenant | 200 |
+| 53 | GET `/users/{id}` | existing user | body contains the `tenant_id` it registered with |
+
+- The test helpers (`register_body`, `login`) send a fixed `TENANT` const, so the existing tests (#1-#47) keep their meaning. #5 (duplicate username) covers the same-tenant 409.
+- A `TenantId` serde test checks that it is a plain JSON string.
 
 ### Error-mapping unit tests (`error.rs`)
 - Each `AppError` variant maps to the right status code and returns a JSON `{error}` body.
@@ -232,3 +267,7 @@ Setup:
    - Assigning `superuser` returns 422.
    - Revoke `seller`, then check it again and expect `false`.
    - Delete the user, then the check returns 404.
+5. Tenant smoke test (confirm `0003_tenant_id` applies on a dev database that already has users):
+   - `psql -c "\d users"` shows `tenant_id` as `not null`, and existing users have the nil UUID.
+   - Register `alice` in tenant A and in tenant B (both 201), then register `alice` in A again (409).
+   - Log in with each tenant (200), then with the wrong tenant (401). Responses show `tenant_id`.

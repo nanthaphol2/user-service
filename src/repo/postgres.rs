@@ -9,10 +9,10 @@ use uuid::Uuid;
 use super::{RepoError, RepoResult, UserRepository, role_target_outcome};
 use crate::domain::{
     Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, DEFAULT_ROLE, NewConsent,
-    RoleName, User, UserCredentials, Username,
+    RoleName, TenantId, User, UserCredentials, Username,
 };
 
-/// Unique index on active usernames (see `migrations/0001_init.sql`).
+/// Unique index on active usernames per tenant (see `migrations/0003_tenant_id.sql`).
 const USERNAME_UNIQUE: &str = "users_username_active_uq";
 /// Unique constraint on consent `(purpose, policy_version)`.
 const CONSENT_UNIQUE: &str = "consents_purpose_version_uq";
@@ -23,7 +23,7 @@ const CONSENT_FOREIGN_KEY: &str = "user_consents_consent_id_fkey";
 /// only accepts literals, and that lets every query be a `&'static str`.
 macro_rules! user_columns {
     () => {
-        "id, username, created_at, updated_at"
+        "id, tenant_id, username, created_at, updated_at"
     };
 }
 
@@ -185,6 +185,7 @@ impl UserRepository for PgUserRepository {
 
     async fn create_user(
         &self,
+        tenant_id: TenantId,
         username: &Username,
         password_hash: &str,
         consents: &[ConsentInput],
@@ -193,10 +194,12 @@ impl UserRepository for PgUserRepository {
         // so an early `?` return leaves no half-created user behind.
         let mut tx = self.pool.begin().await?;
         let user: User = sqlx::query_as(concat!(
-            "INSERT INTO users (id, username, password_hash) VALUES ($1, $2, $3) RETURNING ",
+            "INSERT INTO users (id, tenant_id, username, password_hash) \
+             VALUES ($1, $2, $3, $4) RETURNING ",
             user_columns!()
         ))
         .bind(Uuid::now_v7())
+        .bind(tenant_id)
         .bind(username.as_str())
         .bind(password_hash)
         .fetch_one(&mut *tx)
@@ -259,14 +262,20 @@ impl UserRepository for PgUserRepository {
         .await?)
     }
 
-    async fn find_credentials(&self, username: &str) -> RepoResult<Option<UserCredentials>> {
-        // `lower(username) = lower($1)` matches the expression in the partial unique
+    async fn find_credentials(
+        &self,
+        tenant_id: TenantId,
+        username: &str,
+    ) -> RepoResult<Option<UserCredentials>> {
+        // `(tenant_id, lower(username))` matches the columns of the partial unique
         // index, so Postgres can use that index for this lookup.
         Ok(sqlx::query_as(concat!(
             "SELECT ",
             user_columns!(),
-            ", password_hash FROM users WHERE lower(username) = lower($1) AND deleted_at IS NULL"
+            ", password_hash FROM users \
+             WHERE tenant_id = $1 AND lower(username) = lower($2) AND deleted_at IS NULL"
         ))
+        .bind(tenant_id)
         .bind(username)
         .fetch_optional(&self.pool)
         .await?)

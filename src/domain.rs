@@ -187,6 +187,15 @@ impl TryFrom<String> for ConsentText {
 #[sqlx(transparent)]
 pub struct ConsentId(pub i64);
 
+/// Tenant a user belongs to (the `users.tenant_id` column).
+///
+/// Like `ConsentId`, `transparent` makes it a plain UUID string in JSON and a
+/// `UUID` in Postgres; the newtype only stops it being mixed up with a user id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(transparent)]
+#[sqlx(transparent)]
+pub struct TenantId(pub Uuid);
+
 /// The purpose a PDPA consent is given for.
 ///
 /// Serialized as `snake_case` in JSON and stored as the same text in Postgres.
@@ -280,6 +289,8 @@ pub struct ConsentInput {
 pub struct User {
     /// Time-ordered UUID v7.
     pub id: Uuid,
+    /// Tenant the user belongs to. Usernames are unique within a tenant.
+    pub tenant_id: TenantId,
     /// Username with its original casing.
     pub username: String,
     /// When the user registered.
@@ -432,6 +443,17 @@ mod tests {
         let parsed: ConsentInput =
             serde_json::from_str(r#"{"consent_id": 7, "granted": true}"#).expect("valid");
         assert_eq!(parsed.consent_id, ConsentId(7));
+    }
+
+    #[test]
+    fn tenant_id_is_a_plain_json_string() {
+        let raw = "0193b3a4-7c00-7000-8000-000000000001";
+        let tenant: TenantId = serde_json::from_str(&format!("\"{raw}\"")).expect("valid");
+        assert_eq!(tenant.0.to_string(), raw);
+        assert_eq!(
+            serde_json::to_string(&tenant).expect("serializable"),
+            format!("\"{raw}\"")
+        );
     }
 
     #[test]

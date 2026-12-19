@@ -2,6 +2,9 @@
 //!
 //! `POST /consents` and role assignment/revocation have no authorisation here:
 //! the gateway in front of this service must restrict them to administrators.
+//!
+//! Users belong to a tenant: usernames are unique per tenant, so registration and
+//! login take a `tenant_id`. Every other user endpoint addresses users by `id`.
 
 use std::sync::Arc;
 
@@ -18,7 +21,7 @@ use uuid::Uuid;
 use crate::{
     domain::{
         Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, NewConsent, Password,
-        RoleCheck, RoleName, User, Username,
+        RoleCheck, RoleName, TenantId, User, Username,
     },
     error::AppError,
     password::PasswordService,
@@ -76,6 +79,7 @@ pub struct AppQuery<T>(pub T);
 /// Body of `POST /users`.
 #[derive(Debug, Deserialize)]
 pub struct CreateUserRequest {
+    tenant_id: TenantId,
     username: Username,
     password: Password,
     consents: Vec<ConsentInput>,
@@ -119,6 +123,7 @@ pub struct AssignRoleRequest {
 /// Body of `POST /auth/login`.
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
+    tenant_id: TenantId,
     /// Not validated as `Username`, so a malformed name gets 401 like any wrong one.
     username: String,
     password: SecretString,
@@ -203,7 +208,12 @@ async fn create_user<R: UserRepository>(
     let password_hash = state.passwords.hash(request.password).await?;
     let user = state
         .repo
-        .create_user(&request.username, &password_hash, &request.consents)
+        .create_user(
+            request.tenant_id,
+            &request.username,
+            &password_hash,
+            &request.consents,
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(user)))
 }
@@ -387,13 +397,17 @@ async fn check_role<R: UserRepository>(
 
 /// `POST /auth/login`: verify credentials and return the user.
 ///
-/// Unknown users still go through a full hash check, so timing does not reveal
+/// The username is looked up within `tenant_id` only. Unknown users (including a
+/// wrong tenant) still go through a full hash check, so timing does not reveal
 /// which usernames exist.
 async fn login<R: UserRepository>(
     State(state): State<AppState<R>>,
     AppJson(request): AppJson<LoginRequest>,
 ) -> Result<Json<User>, AppError> {
-    let credentials = state.repo.find_credentials(&request.username).await?;
+    let credentials = state
+        .repo
+        .find_credentials(request.tenant_id, &request.username)
+        .await?;
     // `unzip` on an Option turns `Option<(A, B)>` into `(Option<A>, Option<B>)`.
     let (user, stored_hash) = credentials
         .map(|found| (found.user, found.password_hash))
@@ -423,6 +437,10 @@ mod tests {
     use crate::{password::test_params, repo::memory::InMemoryRepo};
 
     const PASSWORD: &str = "s3cret-pass";
+    /// Tenant the test helpers register and log in with.
+    const TENANT: &str = "0193b3a4-7c00-7000-8000-000000000001";
+    /// A second tenant, for per-tenant uniqueness tests.
+    const OTHER_TENANT: &str = "0193b3a4-7c00-7000-8000-000000000002";
 
     /// Consent definitions seeded by `app()`, in insertion order, so their ids are 1, 2, 3.
     const SEEDED_CONSENTS: [(&str, &str); 3] = [
@@ -502,7 +520,12 @@ mod tests {
     }
 
     fn register_body(username: &str) -> Value {
+        register_body_in(TENANT, username)
+    }
+
+    fn register_body_in(tenant_id: &str, username: &str) -> Value {
         json!({
+            "tenant_id": tenant_id,
             "username": username,
             "password": PASSWORD,
             "consents": [{ "consent_id": PRIVACY_ID, "granted": true }]
@@ -517,7 +540,16 @@ mod tests {
     }
 
     async fn login(app: &Router, username: &str, password: &str) -> (StatusCode, Value) {
-        let body = json!({ "username": username, "password": password });
+        login_in(app, TENANT, username, password).await
+    }
+
+    async fn login_in(
+        app: &Router,
+        tenant_id: &str,
+        username: &str,
+        password: &str,
+    ) -> (StatusCode, Value) {
+        let body = json!({ "tenant_id": tenant_id, "username": username, "password": password });
         send(app, Method::POST, "/auth/login", Some(body)).await
     }
 
@@ -595,6 +627,7 @@ mod tests {
                 .as_str()
                 .is_some_and(|id| Uuid::parse_str(id).is_ok())
         );
+        assert_eq!(body["tenant_id"], TENANT);
         assert!(body["created_at"].is_string() && body["updated_at"].is_string());
     }
 
@@ -608,7 +641,12 @@ mod tests {
         ];
 
         for consents in consent_variants {
-            let body = json!({ "username": "alice", "password": PASSWORD, "consents": consents });
+            let body = json!({
+                "tenant_id": TENANT,
+                "username": "alice",
+                "password": PASSWORD,
+                "consents": consents
+            });
             let (status, response) = send(&app, Method::POST, "/users", Some(body)).await;
 
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -1269,6 +1307,7 @@ mod tests {
     async fn t39_create_user_rejects_unknown_consent_id() {
         let (app, _) = app();
         let body = json!({
+            "tenant_id": TENANT,
             "username": "alice",
             "password": PASSWORD,
             "consents": [
@@ -1395,5 +1434,105 @@ mod tests {
         let status = revoke(&app, &id, "superuser").await;
 
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // ---- tenant ----
+
+    #[tokio::test]
+    async fn t48_create_user_rejects_missing_or_invalid_tenant() {
+        let (app, _) = app();
+        let mut missing = register_body("alice");
+        missing
+            .as_object_mut()
+            .expect("register body is an object")
+            .remove("tenant_id");
+
+        for body in [missing, register_body_in("not-a-uuid", "alice")] {
+            let (status, response) = send(&app, Method::POST, "/users", Some(body)).await;
+
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn t49_same_username_in_two_tenants_is_allowed() {
+        let (app, _) = app();
+        create_user(&app, "alice").await;
+
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            "/users",
+            Some(register_body_in(OTHER_TENANT, "ALICE")),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["tenant_id"], OTHER_TENANT);
+    }
+
+    #[tokio::test]
+    async fn t50_login_with_wrong_tenant_is_unauthorized() {
+        let (app, _) = app();
+        create_user(&app, "alice").await;
+
+        let (status, body) = login_in(&app, OTHER_TENANT, "alice", PASSWORD).await;
+        let (_, wrong_password) = login(&app, "alice", "wrong-pass").await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, wrong_password);
+    }
+
+    #[tokio::test]
+    async fn t51_login_rejects_missing_tenant() {
+        let (app, _) = app();
+        create_user(&app, "alice").await;
+
+        let (status, _) = send(
+            &app,
+            Method::POST,
+            "/auth/login",
+            Some(json!({ "username": "alice", "password": PASSWORD })),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn t52_update_user_allows_username_used_in_other_tenant() {
+        let (app, _) = app();
+        let (status, _) = send(
+            &app,
+            Method::POST,
+            "/users",
+            Some(register_body_in(OTHER_TENANT, "bob")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = create_user(&app, "alice").await;
+
+        let (status, body) = send(
+            &app,
+            Method::PATCH,
+            &format!("/users/{id}"),
+            Some(json!({ "username": "bob" })),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["username"], "bob");
+        assert_eq!(login(&app, "bob", PASSWORD).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn t53_get_user_includes_tenant() {
+        let (app, _) = app();
+        let id = create_user(&app, "alice").await;
+
+        let (status, body) = send(&app, Method::GET, &format!("/users/{id}"), None).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["tenant_id"], TENANT);
     }
 }

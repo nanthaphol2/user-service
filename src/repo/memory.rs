@@ -1,7 +1,7 @@
 //! In-memory `UserRepository` used as a test double for handler tests.
 //!
 //! It mirrors the Postgres semantics that the API relies on: case-insensitive
-//! uniqueness among active users only, soft delete, newest-first consents, and
+//! uniqueness among active users of the same tenant only, soft delete, newest-first consents, and
 //! the consent catalog's unique `(purpose, policy_version)` and foreign key,
 //! and the role catalog seeded by `migrations/0002_roles.sql`.
 
@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::{RepoError, RepoResult, UserRepository, role_target_outcome};
 use crate::domain::{
     Consent, ConsentDefinition, ConsentId, ConsentInput, ConsentPurpose, DEFAULT_ROLE, NewConsent,
-    RoleName, User, UserCredentials, Username,
+    RoleName, TenantId, User, UserCredentials, Username,
 };
 
 /// Role catalog, matching the seed rows in `migrations/0002_roles.sql`.
@@ -74,10 +74,11 @@ impl State {
             .filter(|row| row.deleted_at.is_none())
     }
 
-    /// Whether an active user other than `except` already has `username`.
-    fn username_taken(&self, username: &str, except: Option<Uuid>) -> bool {
+    /// Whether an active user of `tenant_id`, other than `except`, already has `username`.
+    fn username_taken(&self, tenant_id: TenantId, username: &str, except: Option<Uuid>) -> bool {
         self.users.values().any(|row| {
             row.deleted_at.is_none()
+                && row.user.tenant_id == tenant_id
                 && Some(row.user.id) != except
                 && row.user.username.eq_ignore_ascii_case(username)
         })
@@ -220,18 +221,20 @@ impl UserRepository for InMemoryRepo {
 
     async fn create_user(
         &self,
+        tenant_id: TenantId,
         username: &Username,
         password_hash: &str,
         consents: &[ConsentInput],
     ) -> RepoResult<User> {
         let mut state = self.write();
-        if state.username_taken(username.as_str(), None) {
+        if state.username_taken(tenant_id, username.as_str(), None) {
             return Err(RepoError::UsernameTaken);
         }
         state.check_definitions(consents)?;
         let now = Utc::now();
         let user = User {
             id: Uuid::now_v7(),
+            tenant_id,
             username: username.as_str().to_owned(),
             created_at: now,
             updated_at: now,
@@ -270,13 +273,19 @@ impl UserRepository for InMemoryRepo {
         Ok(self.read().active(id).map(|row| row.user.clone()))
     }
 
-    async fn find_credentials(&self, username: &str) -> RepoResult<Option<UserCredentials>> {
+    async fn find_credentials(
+        &self,
+        tenant_id: TenantId,
+        username: &str,
+    ) -> RepoResult<Option<UserCredentials>> {
         Ok(self
             .read()
             .users
             .values()
             .find(|row| {
-                row.deleted_at.is_none() && row.user.username.eq_ignore_ascii_case(username)
+                row.deleted_at.is_none()
+                    && row.user.tenant_id == tenant_id
+                    && row.user.username.eq_ignore_ascii_case(username)
             })
             .map(|row| UserCredentials {
                 user: row.user.clone(),
@@ -290,10 +299,12 @@ impl UserRepository for InMemoryRepo {
 
     async fn update_username(&self, id: Uuid, username: &Username) -> RepoResult<Option<User>> {
         let mut state = self.write();
-        if state.active(id).is_none() {
+        // `let ... else` binds on a match and must leave the function otherwise.
+        let Some(tenant_id) = state.active(id).map(|row| row.user.tenant_id) else {
             return Ok(None);
-        }
-        if state.username_taken(username.as_str(), Some(id)) {
+        };
+        // Uniqueness is per tenant, so only the user's own tenant can conflict.
+        if state.username_taken(tenant_id, username.as_str(), Some(id)) {
             return Err(RepoError::UsernameTaken);
         }
         Ok(state.active_mut(id).map(|row| {
