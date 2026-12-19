@@ -64,6 +64,37 @@ If the code is not fully optimized before handing off to the user, you will be f
 - Limit line length to 100 characters (rustfmt default)
 - Assume the user is a Python expert, but a Rust novice. Include additional code comments around Rust-specific nuances that a Python developer may not recognize.
 
+## Project layout
+- **ALWAYS** use this layout.
+- **MUST** document only store in docs/**.
+- **MUST** main of source code only store in src/** like,
+  - `main.rs` for startup: config, pool, migrations, router, graceful shutdown.
+  - `config.rs` for reads DATABASE_URL and PORT.
+  - `domain.rs` for validated newtypes and DTOs.
+  - `error.rs` AppError and its mapping to status codes and JSON bodies.
+  - `routes.rs` router, request types, handlers and the API tests.
+- **MUST** additional source code like Repository trait and RepoError, in-memory implementation for test or runtime-checked sqlx queries only store in repo/**.
+- example
+```
+.
+├── Cargo.toml / Cargo.lock
+├── Dockerfile              multi-stage: rust:slim build, distroless/cc runtime
+├── .env.example            variables the service reads
+├── docs/
+│   └── doc.md              design decisions, schema, API table and test list
+├── migrations/             sqlx migrations, embedded into the binary at compile time
+└── src/
+    ├── main.rs             startup: config, pool, migrations, router, graceful shutdown
+    ├── config.rs           reads DATABASE_URL and PORT
+    ├── domain.rs           validated newtypes and DTOs
+    ├── error.rs            AppError and its mapping to status codes and JSON bodies
+    ├── routes.rs           router, request types, handlers and the API tests
+    └── repo/
+        ├── mod.rs          Repository trait and RepoError
+        ├── postgres.rs     production implementation (runtime-checked sqlx queries)
+        └── memory.rs       in-memory implementation, compiled for tests only
+```
+
 ## Documentation
 
 - **MUST** include doc comments for all public functions, structs, enums, and methods
