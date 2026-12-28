@@ -1,3 +1,10 @@
+---
+paths:
+  - "**/Dockerfile*"
+  - "**/.dockerignore"
+  - "src/main.rs"
+---
+
 ## Docker and Deployment
 
 - **MUST** shut down gracefully on **both** SIGINT (Ctrl+C) **and** SIGTERM. Combine `tokio::signal::ctrl_c()` and `tokio::signal::unix::signal(SignalKind::terminate())` with `tokio::select!`, and pass the result to `axum::serve(...).with_graceful_shutdown(...)`. `docker stop` and Kubernetes send SIGTERM. The process runs as PID 1 in the container, so an unhandled SIGTERM is ignored and the container is SIGKILLed (exit 137), which drops in-flight requests.
